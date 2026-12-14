@@ -450,7 +450,7 @@ async function viewToday() {
       </div>
     </section>
     <section class="card tile">
-      <div class="tile-head"><h2>물</h2><b>${water} / ${WATER_GOAL}잔</b></div>
+      <div class="tile-head"><h2>물 <span class="muted">한 잔 250ml</span></h2><b>${water} / ${WATER_GOAL}잔</b></div>
       <div class="row" style="justify-content:space-between">
         <div class="cups" aria-hidden="true">${Array.from({ length: Math.max(WATER_GOAL, water) }, (_, i) => `<i class="${i < water ? 'on' : ''}"></i>`).join('')}</div>
         <div class="row">
@@ -458,7 +458,6 @@ async function viewToday() {
           <button class="btn primary" data-act="water" data-step="1">${icon('plus', 16)}한 잔</button>
         </div>
       </div>
-      <p class="muted">한 잔 250ml</p>
     </section>`;
 }
 
