@@ -1,4 +1,4 @@
-const CACHE = 'diet-v14';
+const CACHE = 'diet-v15';
 const SHELL = ['/', '/app.js', '/calc.js', '/guides.js', '/ui.js', '/manifest.json', '/icon-180.png'];
 
 self.addEventListener('install', (e) => {
