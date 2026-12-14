@@ -108,7 +108,6 @@ async function api(path, body) {
 }
 async function claimToken() {
   const res = await fetch('/api/claim', { method: 'POST' });
-  if (res.status === 403) throw new Error('이 앱은 이미 다른 기기와 연결돼 있어요. 설정 → 연결 코드에서 코드를 입력해 주세요.');
   if (!res.ok) throw new Error(`서버에 연결하지 못했어요 (${res.status})`);
   localStorage.token = (await res.json()).token;
 }
@@ -522,7 +521,7 @@ async function viewSettings() {
     <section class="block"><h2>AI 키 (Gemini)</h2>
       ${!keyForm
         ? `<p class="row">${icon('check', 18)}등록돼 있어요</p><div><button class="btn" data-act="edit" data-what="key">키 바꾸기</button></div>`
-        : `<p class="muted">${status.error ? esc(status.error) : '처음 한 번만 하면 돼요. 구글 계정만 있으면 무료예요. 키는 휴대폰이 아니라 내 서버에만 저장돼요.'}</p>
+        : `<p class="muted">${status.error ? esc(status.error) : '처음 한 번만 하면 돼요. 구글 계정만 있으면 무료예요. 키는 앱 서버에 내 연결 코드와 함께 저장되고, 다른 사람과 같이 쓰지 않아요.'}</p>
           <div class="row">
             <button class="btn" data-act="guide" data-guide="key">${icon('book', 16)}그림으로 보는 방법</button>
             <a class="btn" href="${AISTUDIO_KEY_URL}" target="_blank" rel="noopener">AI Studio 열기</a>

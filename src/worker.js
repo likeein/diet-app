@@ -55,22 +55,44 @@ export async function vapidAuth(endpoint, keys, sub) {
   return `vapid t=${unsigned}.${b64u(sig)}, k=${keys.pub}`;
 }
 
-// Empty-payload push: no encryption needed; the service worker picks the text itself.
-async function sendPush(env) {
+// Each person is `user:<token>` → { key?: Gemini key, sub?: push subscription }. Anyone can join; nobody shares a key.
+const userKey = (token) => `user:${token}`;
+const saveUser = (env, token, user) => env.KV.put(userKey(token), JSON.stringify(user));
+
+// Before multi-user there was one `token`, `gemini_key` and `sub`; the first request with that token moves them over.
+async function loadUser(env, token) {
+  if (!token) return null;
+  const user = await env.KV.get(userKey(token), 'json');
+  if (user || token !== (await env.KV.get('token'))) return user;
+  const moved = {};
+  const key = await env.KV.get('gemini_key');
   const sub = await env.KV.get('sub', 'json');
+  if (key) moved.key = key;
+  if (sub) moved.sub = sub;
+  await saveUser(env, token, moved);
+  await Promise.all(['token', 'gemini_key', 'sub'].map((k) => env.KV.delete(k)));
+  return moved;
+}
+
+// Empty-payload push: no encryption needed; the service worker picks the text itself.
+async function sendPush(env, token, user) {
+  const sub = user.sub;
   if (!sub) return 'no-subscription';
   const res = await fetch(sub.endpoint, {
     method: 'POST',
     headers: { Authorization: await vapidAuth(sub.endpoint, await vapidKeys(env), sub.contact), TTL: '3600', Urgency: 'high' },
   });
-  if (res.status === 404 || res.status === 410) await env.KV.delete('sub'); // subscription gone; app must re-enable
+  if (res.status === 404 || res.status === 410) { // subscription gone; that person must re-enable
+    delete user.sub;
+    await saveUser(env, token, user);
+  }
   return res.status;
 }
 
 const GEMINI = 'https://generativelanguage.googleapis.com/v1beta/models';
 
 // Checks the key and that the configured model still exists, then stores the key server-side only.
-async function saveGeminiKey(env, raw) {
+async function saveGeminiKey(env, token, user, raw) {
   const key = String(raw || '').trim();
   if (!key) return json({ error: '키를 입력해 주세요' }, 400);
   const res = await fetch(`${GEMINI}/${env.GEMINI_MODEL}`, { headers: { 'x-goog-api-key': key } });
@@ -80,12 +102,11 @@ async function saveGeminiKey(env, raw) {
     if (res.status === 404) return json({ error: `모델 ${env.GEMINI_MODEL}을 찾지 못했어요. wrangler.toml의 GEMINI_MODEL을 바꿔야 해요.` }, 400);
     return json({ error: `Google이 키를 거절했어요 (${res.status}): ${detail}` }, 400);
   }
-  await env.KV.put('gemini_key', key);
+  await saveUser(env, token, { ...user, key });
   return json({ ok: true });
 }
 
-async function askGemini(env, { prompt, image }) {
-  const key = await env.KV.get('gemini_key');
+async function askGemini(env, key, { prompt, image }) {
   if (!key) return json({ error: '설정 → AI 키에서 Gemini 키를 먼저 등록해 주세요' }, 400);
   const parts = [{ text: prompt }];
   if (image) parts.unshift({ inline_data: { mime_type: 'image/jpeg', data: image } });
@@ -109,38 +130,39 @@ async function askGemini(env, { prompt, image }) {
 
 async function handleApi(request, env) {
   const path = new URL(request.url).pathname;
-  const token = await env.KV.get('token');
 
   if (path === '/api/claim' && request.method === 'POST') {
-    if (token) return json({ error: 'already-claimed' }, 403);
+    // shortcut: open sign-up with no rate limit; add one if strangers start filling KV (free plan: 1,000 writes/day)
     const fresh = crypto.randomUUID();
-    await env.KV.put('token', fresh);
+    await saveUser(env, fresh, {});
     return json({ token: fresh });
   }
-  if (!token || request.headers.get('x-token') !== token) return json({ error: 'unauthorized' }, 401);
+  const token = request.headers.get('x-token');
+  const user = await loadUser(env, token);
+  if (!user) return json({ error: 'unauthorized' }, 401);
 
   const body = request.method === 'POST' ? await request.json().catch(() => ({})) : {};
   switch (path) {
     case '/api/check':
-      return json({ ok: true, hasKey: !!(await env.KV.get('gemini_key')) });
+      return json({ ok: true, hasKey: !!user.key });
     case '/api/gemini-key':
-      return saveGeminiKey(env, body.key);
+      return saveGeminiKey(env, token, user, body.key);
     case '/api/vapid':
       return json({ key: (await vapidKeys(env)).pub });
     case '/api/subscribe':
       if (!body.subscription?.endpoint) return json({ error: 'bad subscription' }, 400);
       // Apple requires a VAPID contact URL; the app's own origin avoids sending any personal email.
-      await env.KV.put('sub', JSON.stringify({ ...body.subscription, contact: new URL(request.url).origin }));
+      await saveUser(env, token, { ...user, sub: { ...body.subscription, contact: new URL(request.url).origin } });
       return json({ ok: true });
     case '/api/log':
       if (!/^\d{4}-\d{2}-\d{2}$/.test(body.date) || !body.slot) return json({ error: 'bad log' }, 400);
-      await env.KV.put(`log:${body.date}:${body.slot}`, '1', { expirationTtl: 3 * 86400 });
+      await env.KV.put(`log:${token}:${body.date}:${body.slot}`, '1', { expirationTtl: 3 * 86400 });
       return json({ ok: true });
     case '/api/ai':
       if (typeof body.prompt !== 'string') return json({ error: 'bad prompt' }, 400);
-      return askGemini(env, body);
+      return askGemini(env, user.key, body);
     case '/api/test-push':
-      return json({ result: await sendPush(env) });
+      return json({ result: await sendPush(env, token, user) });
   }
   return json({ error: 'not found' }, 404);
 }
@@ -152,7 +174,19 @@ export default {
   },
   async scheduled(event, env) {
     const slot = event.cron === LUNCH_CRON ? 'lunch' : 'dinner';
-    if (await env.KV.get(`log:${kstDate()}:${slot}`)) return;
-    await sendPush(env);
+    const legacy = await env.KV.get('token');
+    if (legacy) await loadUser(env, legacy); // the owner may not open the app before the first reminder
+    // shortcut: reads every user each run (one list page = 1,000 people); fine for friends, page through `cursor` beyond that
+    const { keys } = await env.KV.list({ prefix: 'user:' });
+    for (const { name } of keys) {
+      const token = name.slice(5);
+      const user = await env.KV.get(name, 'json');
+      if (!user?.sub || (await env.KV.get(`log:${token}:${kstDate()}:${slot}`))) continue;
+      try {
+        await sendPush(env, token, user);
+      } catch (err) {
+        console.log('push failed', err.message); // one bad subscription must not stop everyone else's reminder
+      }
+    }
   },
 };

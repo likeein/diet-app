@@ -9,8 +9,11 @@ const fakeKV = () => {
     get: async (k, t) => (m.has(k) ? (t === 'json' ? JSON.parse(m.get(k)) : m.get(k)) : null),
     put: async (k, v) => void m.set(k, v),
     delete: async (k) => void m.delete(k),
+    list: async ({ prefix }) => ({ keys: [...m.keys()].filter((k) => k.startsWith(prefix)).map((name) => ({ name })), list_complete: true }),
   };
 };
+const claim = async (env) => (await (await worker.fetch(req('/api/claim', { method: 'POST' }), env)).json()).token;
+const user = (env, token) => JSON.parse(env.KV.m.get(`user:${token}`));
 const req = (path, { token, body, method = body ? 'POST' : 'GET' } = {}) =>
   new Request(`https://diet.example.dev${path}`, {
     method,
@@ -39,46 +42,78 @@ test('VAPID JWT verifies with the public key and targets the push origin', async
   assert.ok(ok);
 });
 
-test('claim works once; API needs the token', async () => {
+test('anyone can join with their own token; the API needs a known token', async () => {
   const env = { KV: fakeKV() };
-  const first = await worker.fetch(req('/api/claim', { method: 'POST' }), env);
-  const { token } = await first.json();
-  assert.ok(token);
-  assert.equal((await worker.fetch(req('/api/claim', { method: 'POST' }), env)).status, 403);
+  const a = await claim(env), b = await claim(env);
+  assert.ok(a && b && a !== b);
   assert.equal((await worker.fetch(req('/api/check'), env)).status, 401);
   assert.equal((await worker.fetch(req('/api/check', { token: 'wrong' }), env)).status, 401);
-  assert.equal((await worker.fetch(req('/api/check', { token }), env)).status, 200);
+  assert.equal((await worker.fetch(req('/api/check', { token: a }), env)).status, 200);
+  assert.equal((await worker.fetch(req('/api/check', { token: b }), env)).status, 200);
 });
 
-test('reminder: skipped when meal logged, sent when not, 410 drops the subscription', async () => {
+test('the single-user owner keeps working: old token, key and subscription move to their account', async () => {
   const env = { KV: fakeKV() };
-  const { token } = await (await worker.fetch(req('/api/claim', { method: 'POST' }), env)).json();
-  await worker.fetch(req('/api/subscribe', { token, body: { subscription: { endpoint: 'https://web.push.apple.com/x' } } }), env);
+  env.KV.m.set('token', 'owner');
+  env.KV.m.set('gemini_key', 'AIzaOwner');
+  env.KV.m.set('sub', JSON.stringify({ endpoint: 'https://web.push.apple.com/o', contact: 'https://x' }));
+  const res = await worker.fetch(req('/api/check', { token: 'owner' }), env);
+  assert.equal(res.status, 200);
+  assert.equal((await res.json()).hasKey, true);
+  assert.deepEqual(user(env, 'owner'), { key: 'AIzaOwner', sub: { endpoint: 'https://web.push.apple.com/o', contact: 'https://x' } });
+  for (const k of ['token', 'gemini_key', 'sub']) assert.equal(env.KV.m.has(k), false, `${k} cleaned up`);
+  assert.equal((await worker.fetch(req('/api/check', { token: 'someone-else' }), env)).status, 401);
+});
+
+test('the owner still gets the first reminder even if they have not opened the app since the update', async () => {
+  const env = { KV: fakeKV() };
+  env.KV.m.set('token', 'owner');
+  env.KV.m.set('sub', JSON.stringify({ endpoint: 'https://web.push.apple.com/o' }));
+  const calls = [];
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = async (url) => (calls.push(url), new Response(null, { status: 201 }));
+  try {
+    await worker.scheduled({ cron: '30 4 * * *' }, env);
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+  assert.deepEqual(calls, ['https://web.push.apple.com/o']);
+});
+
+test('reminders are per person: only the one who did not log gets a push; 410 drops only theirs', async () => {
+  const env = { KV: fakeKV() };
+  const a = await claim(env), b = await claim(env);
+  const sub = (token, endpoint) => worker.fetch(req('/api/subscribe', { token, body: { subscription: { endpoint } } }), env);
+  await sub(a, 'https://web.push.apple.com/a');
+  await sub(b, 'https://web.push.apple.com/b');
+  await claim(env); // a third person who never turned notifications on
 
   const calls = [];
   const realFetch = globalThis.fetch;
   let status = 201;
   globalThis.fetch = async (url, init) => (calls.push({ url, init }), new Response(null, { status }));
   try {
-    await worker.fetch(req('/api/log', { token, body: { date: kstDate(), slot: 'lunch' } }), env);
+    await worker.fetch(req('/api/log', { token: a, body: { date: kstDate(), slot: 'lunch' } }), env);
     await worker.scheduled({ cron: '30 4 * * *' }, env);
-    assert.equal(calls.length, 0, 'lunch logged → no push');
-
-    await worker.scheduled({ cron: '30 10 * * *' }, env);
-    assert.equal(calls.length, 1, 'dinner not logged → push');
+    assert.deepEqual(calls.map((c) => c.url), ['https://web.push.apple.com/b'], 'a logged lunch → only b');
     assert.match(calls[0].init.headers.Authorization, /^vapid t=.+, k=.+$/);
 
+    calls.length = 0;
     status = 410;
+    await worker.fetch(req('/api/log', { token: a, body: { date: kstDate(), slot: 'dinner' } }), env);
     await worker.scheduled({ cron: '30 10 * * *' }, env);
-    assert.equal(env.KV.m.has('sub'), false);
+    assert.deepEqual(calls.map((c) => c.url), ['https://web.push.apple.com/b']);
+    assert.equal(user(env, b).sub, undefined, 'gone subscription removed');
+    assert.equal(user(env, a).sub.endpoint, 'https://web.push.apple.com/a', 'others untouched');
   } finally {
     globalThis.fetch = realFetch;
   }
 });
 
-test('gemini key: rejected when invalid or model missing, stored when valid', async () => {
+test('gemini key: rejected when invalid or model missing, stored per person when valid', async () => {
   const env = { KV: fakeKV(), GEMINI_MODEL: 'm' };
-  const { token } = await (await worker.fetch(req('/api/claim', { method: 'POST' }), env)).json();
+  const token = await claim(env);
+  const other = await claim(env);
   const realFetch = globalThis.fetch;
   const save = (key) => worker.fetch(req('/api/gemini-key', { token, body: { key } }), env);
   try {
@@ -86,31 +121,35 @@ test('gemini key: rejected when invalid or model missing, stored when valid', as
     assert.equal((await save('bad')).status, 400);
     globalThis.fetch = async () => new Response('{}', { status: 404 });
     assert.match((await (await save('ok')).json()).error, /모델 m/);
-    assert.equal(env.KV.m.has('gemini_key'), false);
+    assert.equal(user(env, token).key, undefined);
 
     let seenKey;
     globalThis.fetch = async (url, init) => ((seenKey = init.headers['x-goog-api-key']), new Response('{}'));
     assert.equal((await save('  AIzaGood ')).status, 200);
     assert.equal(seenKey, 'AIzaGood');
-    assert.equal(env.KV.m.get('gemini_key'), 'AIzaGood');
+    assert.equal(user(env, token).key, 'AIzaGood');
     assert.equal((await (await worker.fetch(req('/api/check', { token }), env)).json()).hasKey, true);
+    assert.equal((await (await worker.fetch(req('/api/check', { token: other }), env)).json()).hasKey, false, "someone else's key is never shared");
   } finally {
     globalThis.fetch = realFetch;
   }
 });
 
-test('ai route passes Gemini JSON through and reports errors', async () => {
+test('ai route uses only the caller\'s own key, passes Gemini JSON through and reports errors', async () => {
   const env = { KV: fakeKV(), GEMINI_MODEL: 'm' };
-  const { token } = await (await worker.fetch(req('/api/claim', { method: 'POST' }), env)).json();
-  const noKey = await worker.fetch(req('/api/ai', { token, body: { prompt: 'p' } }), env);
+  const token = await claim(env);
+  const keyless = await claim(env);
+  env.KV.m.set(`user:${token}`, JSON.stringify({ key: 'k-own' }));
+  const noKey = await worker.fetch(req('/api/ai', { token: keyless, body: { prompt: 'p' } }), env);
   assert.match((await noKey.json()).error, /AI 키/);
-  env.KV.m.set('gemini_key', 'k');
   const realFetch = globalThis.fetch;
   try {
-    const answer = { foods: [{ name: '김밥', kcal: 480 }], advice: '저녁은 가볍게' };
-    globalThis.fetch = async () => Response.json({ candidates: [{ content: { parts: [{ text: JSON.stringify(answer) }] } }] });
+    const answer = { foods: [{ name: '김밥', kcal: 480 }], advice: '저녁은 가볍게', exercise: '20분 걷기' };
+    let seenKey;
+    globalThis.fetch = async (url, init) => ((seenKey = init.headers['x-goog-api-key']), Response.json({ candidates: [{ content: { parts: [{ text: JSON.stringify(answer) }] } }] }));
     const ok = await worker.fetch(req('/api/ai', { token, body: { prompt: 'p', image: 'AAAA' } }), env);
     assert.deepEqual(await ok.json(), answer);
+    assert.equal(seenKey, 'k-own');
 
     globalThis.fetch = async () => Response.json({ error: { message: 'quota' } }, { status: 429 });
     const bad = await worker.fetch(req('/api/ai', { token, body: { prompt: 'p' } }), env);
