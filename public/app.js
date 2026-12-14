@@ -566,19 +566,19 @@ async function viewWeight() {
     : '';
   const goal = state.profile.goal;
   const todayDay = await getDay(today());
-  let chart = '<p class="muted">체중을 두 번 이상 기록하면 그래프가 그려져요.</p>';
-  if (points.length >= 2) {
+  let chart = '<p class="muted">체중을 기록하면 그래프가 그려져요.</p>';
+  if (points.length) {
     const ws = [...points.map((p) => p.weight), goal];
     const lo = Math.min(...ws) - 1, hi = Math.max(...ws) + 1;
-    const x = (i) => 10 + (i / (points.length - 1)) * 300;
+    const x = (i) => (points.length === 1 ? 160 : 10 + (i / (points.length - 1)) * 300); // one weigh-in: a dot in the middle
     const y = (w) => 10 + ((hi - w) / (hi - lo)) * 140;
     chart = `<svg class="chart" viewBox="0 0 320 170" role="img" aria-label="체중 변화 그래프">
       <line x1="10" x2="310" y1="${y(goal)}" y2="${y(goal)}" stroke="var(--ink-2)" stroke-dasharray="3 4"/>
       <text x="310" y="${y(goal) - 6}" text-anchor="end" font-size="11" fill="var(--muted)">목표 ${goal}kg</text>
       <polyline fill="none" stroke="var(--accent)" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" points="${points.map((p, i) => `${x(i)},${y(p.weight)}`).join(' ')}"/>
       ${points.map((p, i) => `<circle cx="${x(i)}" cy="${y(p.weight)}" r="${i === points.length - 1 ? 4.5 : 3}" fill="${swollen(p) ? 'var(--card)' : i === points.length - 1 ? 'var(--accent)' : 'var(--card)'}" stroke="${swollen(p) ? 'var(--muted)' : 'var(--accent)'}" stroke-width="2" ${swollen(p) ? 'stroke-dasharray="2 2"' : ''}/>`).join('')}
-      <text x="10" y="166" font-size="11" fill="var(--muted)">${points[0].date.slice(5)}</text>
-      <text x="310" y="166" text-anchor="end" font-size="11" fill="var(--muted)">${points.at(-1).date.slice(5)}</text>
+      <text x="${x(0)}" y="166" font-size="11" fill="var(--muted)" text-anchor="${points.length === 1 ? 'middle' : 'start'}">${points[0].date.slice(5)}</text>
+      ${points.length > 1 ? `<text x="310" y="166" text-anchor="end" font-size="11" fill="var(--muted)">${points.at(-1).date.slice(5)}</text>` : ''}
     </svg>${points.some(swollen) ? '<p class="muted">회색 점선 동그라미는 생리 기간 체중이에요. 붓기가 섞여 있어서 예상일 계산에서는 빼요.</p>' : ''}`;
   }
   const togo = Math.round(((steady.at(-1)?.weight ?? now) - goal) * 10) / 10; // water weight must not look like lost progress
