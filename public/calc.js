@@ -99,6 +99,22 @@ export function goalEta(points, goal) {
   return { date, perWeek };
 }
 
+// flags: { 'YYYY-MM-DD': 'start' | 'end' } from day records. Returns the 1-based day of the period
+// `date` falls in (the end day included), or 0. shortcut: a period never marked as ended stops after
+// 10 days on its own; if people want longer ones, make the cap a setting.
+const PERIOD_MAX = 10;
+export function periodDay(date, flags) {
+  for (let n = 1; n <= PERIOD_MAX; n++) {
+    const d = new Date(Date.parse(`${date}T12:00:00Z`) - (n - 1) * 86400e3).toISOString().slice(0, 10);
+    if (flags[d] === 'start') return n;
+    if (flags[d] === 'end' && n > 1) return 0; // an end before `date` closed it
+  }
+  return 0;
+}
+
+const PERIOD_RULE = (n) =>
+  `생리 ${n}일째야. 이 시기에 늘어난 체중과 붓기는 대부분 수분이니 살이 찐 게 아니라고 안심시켜. 운동은 걷기·스트레칭·요가처럼 가볍게 권하고 쉬어도 괜찮다고 해. 식욕이 늘 수 있으니 탓하지 말고 단백질·철분이 든 음식(살코기, 달걀, 두부, 시금치 등)을 권해.`;
+
 const describeDay = (day) =>
   SLOTS.map((s) => {
     if (day.skipped.includes(s)) return `${SLOT_NAMES[s]}: 안 먹음`;
@@ -118,11 +134,13 @@ const EXERCISE_RULE = [
 
 // newMeal: { slot, text?, hasPhoto } or null when the user only asks for advice.
 // recent: the days before this one, [{ date, exercise }], so the coach can see the exercise pattern.
-export function buildPrompt({ profile, day, target, time, newMeal, recent = [] }) {
+// period: day of the menstrual period (0 = not in one).
+export function buildPrompt({ profile, day, target, time, newMeal, recent = [], period = 0 }) {
   const m = dayMacros(day);
   const lines = [
     '너는 친근한 한국인 다이어트 코치야.',
     userLine(profile),
+    ...(period ? [PERIOD_RULE(period)] : []),
     `하루 목표 섭취량 ${target}kcal, 오늘 운동으로 ${day.exercise || 0}kcal 소모 (목표에 더해서 생각해).`,
     ...(recent.length ? [`최근 운동: ${recent.map((d) => `${d.date.slice(5)} ${d.exercise || 0}kcal`).join(', ')}`] : []),
     `단백질 목표 ${proteinTarget(profile.weight)}g. 지금까지 단백질 ${m.protein}g, 탄수화물 ${m.carbs}g, 지방 ${m.fat}g.`,
@@ -144,15 +162,17 @@ export function buildPrompt({ profile, day, target, time, newMeal, recent = [] }
 }
 
 // days: one record per date of the week (empty days included as newDay).
-export function buildWeekPrompt({ profile, target, days, label }) {
+// periodDays: { 'YYYY-MM-DD': day of period } for the week's period days.
+export function buildWeekPrompt({ profile, target, days, label, periodDays = {} }) {
   return [
     '너는 친근한 한국인 다이어트 코치야.',
     userLine(profile),
+    ...(Object.keys(periodDays).length ? ['생리 기간이 있는 주야. 그 기간의 체중 증가와 운동 감소는 수분·컨디션 때문일 수 있으니 실패로 보지 말고 감안해.'] : []),
     `하루 목표 섭취량 ${target}kcal (운동한 날은 운동 칼로리만큼 더), 단백질 목표 ${proteinTarget(profile.weight)}g, 물 목표 ${WATER_GOAL}잔.`,
     `${label} 한 주 기록:`,
     ...days.map((d) => {
       const m = dayMacros(d);
-      return `[${d.date}] 총 ${dayKcal(d)}kcal, 단백질 ${m.protein}g, 운동 ${d.exercise || 0}kcal, 물 ${d.water || 0}잔${d.weight ? `, 체중 ${d.weight}kg` : ''}\n${describeDay(d)}`;
+      return `[${d.date}] 총 ${dayKcal(d)}kcal, 단백질 ${m.protein}g, 운동 ${d.exercise || 0}kcal, 물 ${d.water || 0}잔${d.weight ? `, 체중 ${d.weight}kg` : ''}${periodDays[d.date] ? `, 생리 ${periodDays[d.date]}일째` : ''}\n${describeDay(d)}`;
     }),
     'foods: 빈 배열로 둬.',
     'advice: 이번 주 식단을 돌아보고 잘한 점 1가지, 아쉬운 점 1~2가지(요일, 시간대, 간식 같은 패턴 중심), 다음 주에 실천할 구체적인 팁 2가지를 짧은 문단으로 써. 기록이 없는 날은 기록을 빠뜨린 것일 수 있다고 감안해.',

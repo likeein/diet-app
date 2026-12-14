@@ -2,8 +2,28 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   dailyTarget, dayKcal, newDay, buildPrompt, dayStatus, summarize,
-  dayMacros, frequentFoods, lastMealAt, goalEta, buildWeekPrompt, proteinTarget, normalizeDay, nextQuotaReset,
+  dayMacros, frequentFoods, lastMealAt, goalEta, buildWeekPrompt, proteinTarget, normalizeDay, nextQuotaReset, periodDay,
 } from '../public/calc.js';
+
+test('period days count from the start mark, include the end day, and stop after 10 days if never ended', () => {
+  const flags = { '2026-12-01': 'start', '2026-12-05': 'end', '2026-12-20': 'start' };
+  assert.equal(periodDay('2026-11-30', flags), 0);
+  assert.equal(periodDay('2026-12-01', flags), 1);
+  assert.equal(periodDay('2026-12-05', flags), 5);
+  assert.equal(periodDay('2026-12-06', flags), 0);
+  assert.equal(periodDay('2026-12-29', flags), 10);
+  assert.equal(periodDay('2026-12-30', flags), 0); // forgot to tap "끝": stop on its own
+});
+
+test('coach prompt mentions the period only on period days', () => {
+  const base = { profile: { sex: 'f', age: 30, height: 160, weight: 60, goal: 55 }, day: newDay('2026-12-14'), target: 1300, time: '12:00', newMeal: null };
+  assert.match(buildPrompt({ ...base, period: 2 }), /생리 2일째.*수분/s);
+  assert.doesNotMatch(buildPrompt(base), /생리/);
+  const days = [{ ...newDay('2026-12-14'), period: 'start' }, newDay('2026-12-15')];
+  const week = buildWeekPrompt({ profile: base.profile, target: 1300, days, label: 'w', periodDays: { '2026-12-14': 1 } });
+  assert.match(week, /\[2026-12-14\].*생리 1일째/);
+  assert.doesNotMatch(week, /\[2026-12-15\][^\n]*생리/);
+});
 
 test('Gemini daily quota resets at midnight Pacific: 17:00 KST in winter, 16:00 KST in summer', () => {
   assert.equal(new Date(nextQuotaReset(Date.parse('2026-12-14T06:00:00Z'))).toISOString(), '2026-12-14T08:00:00.000Z');

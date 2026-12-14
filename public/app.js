@@ -1,7 +1,7 @@
 import {
   SLOTS, SLOT_NAMES, WATER_GOAL, newDay, normalizeDay, dailyTarget, dayKcal, entryKcal, buildPrompt, buildWeekPrompt,
   dayStatus, summarize, dayMacros, proteinTarget, frequentFoods, lastMealAt, goalEta,
-  nextQuotaReset,
+  nextQuotaReset, periodDay,
 } from './calc.js';
 import { guideHtml, SHORTCUT_RUN_URL, AISTUDIO_KEY_URL } from './guides.js';
 import { icon, THEMES, currentTheme, applyTheme } from './ui.js';
@@ -139,9 +139,17 @@ const RANGES = [['day', '일별'], ['week', '주간'], ['month', '월간']];
 const defaultRange = () => localStorage.defaultRange || 'day';
 const state = { tab: 'today', date: today(), profile: null, range: defaultRange(), anchor: today(), editing: null };
 
+// Period start/end marks ({ date: 'start' | 'end' }) as stored on the day records.
+const flagsOf = (days) => Object.fromEntries(days.filter((d) => d.period).map((d) => [d.date, d.period]));
+const periodFlags = async () => flagsOf(await allDays());
+const tracksPeriod = () => state.profile?.sex === 'f';
+
+// Weigh-ins during a period are mostly water, so targets use the latest one outside a period.
 async function currentWeight() {
-  const days = (await allDays()).filter((d) => d.weight).sort((a, b) => a.date.localeCompare(b.date));
-  return days.at(-1)?.weight ?? state.profile.weight;
+  const all = await allDays();
+  const flags = flagsOf(all);
+  const days = all.filter((d) => d.weight).sort((a, b) => a.date.localeCompare(b.date));
+  return (days.filter((d) => !periodDay(d.date, flags)).at(-1) ?? days.at(-1))?.weight ?? state.profile.weight;
 }
 async function target() {
   return dailyTarget({ ...state.profile, weight: await currentWeight() });
@@ -169,6 +177,7 @@ async function analyze(date, slot, id) {
       time: date === today() ? nowHM() : `${entry.time} (지난 날짜 기록)`,
       newMeal: { slot, text: entry.text, hasPhoto: !!entry.photo },
       recent: await recentExercise(date),
+      period: periodDay(date, await periodFlags()),
     });
     let image;
     if (entry.photo) {
@@ -206,7 +215,7 @@ async function askAdvice() {
   try {
     toast('AI가 조언을 쓰고 있어요…');
     const res = await api('/api/ai', {
-      prompt: buildPrompt({ profile: { ...state.profile, weight: await currentWeight() }, day, target: await target(), time: nowHM(), newMeal: null, recent: await recentExercise(date) }),
+      prompt: buildPrompt({ profile: { ...state.profile, weight: await currentWeight() }, day, target: await target(), time: nowHM(), newMeal: null, recent: await recentExercise(date), period: periodDay(date, await periodFlags()) }),
     });
     await editDay(date, (d) => saveCoach(d, res));
     render();
@@ -268,6 +277,15 @@ const coachCard = (key, title, food, exercise, actions, { fresh = false, at = 0 
     </div>
   </details>`;
 };
+async function periodRow(day) {
+  if (!tracksPeriod()) return '';
+  const n = periodDay(day.date, await periodFlags());
+  const label = !n ? '생리 시작' : day.period === 'start' ? '시작 취소' : day.period === 'end' ? '끝 취소' : '오늘 끝났어요';
+  return `<div class="period-row">
+    ${n ? `<span class="period-chip">생리 ${n}일째</span><span class="muted">붓기와 늘어난 체중은 대부분 수분이에요</span>` : '<span class="muted">생리가 시작됐다면 눌러 주세요</span>'}
+    <button class="btn" data-act="menstruation">${label}</button>
+  </div>`;
+}
 async function viewToday() {
   const day = await getDay(state.date);
   // An open card shows the new advice this once; the next screen update drops the mark.
@@ -363,6 +381,7 @@ async function viewToday() {
         ${fasting ? `<span>${icon('clock', 14)}${fasting}</span>` : ''}
       </div>
     </div>
+    ${await periodRow(day)}
     ${coachCard('coach', '오늘의 AI 코치', day.advice || '식사를 기록하면 다음 끼니를 추천해 드려요', day.exerciseAdvice,
       '<button class="btn ghost" data-act="advice">조언 다시 받기</button>', { fresh: freshAdvice(day), at: day.adviceAt })}
     <ul class="meals">${SLOTS.map(mealHtml).join('')}</ul>
@@ -499,8 +518,15 @@ async function viewHistory() {
 }
 
 async function viewWeight() {
-  const points = (await allDays()).filter((d) => d.weight).sort((a, b) => a.date.localeCompare(b.date));
+  const all = await allDays();
+  const flags = flagsOf(all);
+  const points = all.filter((d) => d.weight).sort((a, b) => a.date.localeCompare(b.date));
+  const swollen = (p) => periodDay(p.date, flags) > 0; // period weigh-ins: shown, but kept out of the trend
+  const steady = points.filter((p) => !swollen(p));
   const now = points.at(-1)?.weight ?? state.profile.weight;
+  const periodNote = points.length && swollen(points.at(-1))
+    ? `생리 기간이라 붓기가 섞여 있을 수 있어요. ${steady.length ? `목표 칼로리와 예상일은 생리 전 체중(${steady.at(-1).weight}kg)으로 계산해요.` : ''}`
+    : '';
   const goal = state.profile.goal;
   const todayDay = await getDay(today());
   let chart = '<p class="muted">체중을 두 번 이상 기록하면 그래프가 그려져요.</p>';
@@ -513,13 +539,13 @@ async function viewWeight() {
       <line x1="10" x2="310" y1="${y(goal)}" y2="${y(goal)}" stroke="var(--ink-2)" stroke-dasharray="3 4"/>
       <text x="310" y="${y(goal) - 6}" text-anchor="end" font-size="11" fill="var(--muted)">목표 ${goal}kg</text>
       <polyline fill="none" stroke="var(--accent)" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" points="${points.map((p, i) => `${x(i)},${y(p.weight)}`).join(' ')}"/>
-      ${points.map((p, i) => `<circle cx="${x(i)}" cy="${y(p.weight)}" r="${i === points.length - 1 ? 4.5 : 3}" fill="${i === points.length - 1 ? 'var(--accent)' : 'var(--card)'}" stroke="var(--accent)" stroke-width="2"/>`).join('')}
+      ${points.map((p, i) => `<circle cx="${x(i)}" cy="${y(p.weight)}" r="${i === points.length - 1 ? 4.5 : 3}" fill="${swollen(p) ? 'var(--card)' : i === points.length - 1 ? 'var(--accent)' : 'var(--card)'}" stroke="${swollen(p) ? 'var(--muted)' : 'var(--accent)'}" stroke-width="2" ${swollen(p) ? 'stroke-dasharray="2 2"' : ''}/>`).join('')}
       <text x="10" y="166" font-size="11" fill="var(--muted)">${points[0].date.slice(5)}</text>
       <text x="310" y="166" text-anchor="end" font-size="11" fill="var(--muted)">${points.at(-1).date.slice(5)}</text>
-    </svg>`;
+    </svg>${points.some(swollen) ? '<p class="muted">회색 점선 동그라미는 생리 기간 체중이에요. 붓기가 섞여 있어서 예상일 계산에서는 빼요.</p>' : ''}`;
   }
-  const togo = Math.round((now - goal) * 10) / 10;
-  const eta = goalEta(points, goal);
+  const togo = Math.round(((steady.at(-1)?.weight ?? now) - goal) * 10) / 10; // water weight must not look like lost progress
+  const eta = goalEta(steady, goal);
   const etaText = eta.date
     ? `지금 추세(주 ${eta.perWeek}kg)라면 <b>${new Date(`${eta.date}T12:00:00`).toLocaleDateString('ko-KR', { year: 'numeric', month: 'long', day: 'numeric' })}</b>쯤 목표에 도달해요.`
     : {
@@ -528,6 +554,7 @@ async function viewWeight() {
       }[eta.reason] || '';
   return `<h1>체중</h1>
     <p>지금 <b>${now}kg</b> · ${togo > 0 ? `목표까지 ${togo}kg 남았어요` : '목표에 도달했어요'}</p>
+    ${periodNote ? `<p class="muted">${periodNote}</p>` : ''}
     ${etaText ? `<p class="muted">${etaText}</p>` : ''}
     <form class="stack" data-form="weight">
       <label>날짜<input name="date" type="date" required value="${today()}" max="${today()}"></label>
@@ -535,7 +562,7 @@ async function viewWeight() {
       <button class="btn primary">기록하기</button>
     </form>
     ${chart}
-    <ul class="list">${[...points].reverse().slice(0, 14).map((p) => `<li><button data-act="goto" data-date="${p.date}"><span>${dateLabel(p.date)}</span><b>${p.weight}kg</b></button></li>`).join('')}</ul>`;
+    <ul class="list">${[...points].reverse().slice(0, 14).map((p) => `<li><button data-act="goto" data-date="${p.date}"><span>${dateLabel(p.date)}${swollen(p) ? ' <span class="muted">· 생리</span>' : ''}</span><b>${p.weight}kg</b></button></li>`).join('')}</ul>`;
 }
 
 const profileForm = (p = {}, submit) => `
@@ -807,10 +834,12 @@ async function onAct(act, el) {
       const from = el.dataset.from;
       const list = datesFrom(from, 7);
       const days = await Promise.all(list.filter((d) => d <= today()).map(getDay));
+      const flags = await periodFlags();
+      const periodDays = Object.fromEntries(days.map((d) => [d.date, periodDay(d.date, flags)]).filter(([, n]) => n));
       toast('AI가 한 주를 돌아보고 있어요…');
       try {
         const res = await api('/api/ai', {
-          prompt: buildWeekPrompt({ profile: { ...state.profile, weight: await currentWeight() }, target: await target(), days, label: `${shortDate(from)} ~ ${shortDate(list[6])}` }),
+          prompt: buildWeekPrompt({ profile: { ...state.profile, weight: await currentWeight() }, target: await target(), days, periodDays, label: `${shortDate(from)} ~ ${shortDate(list[6])}` }),
         });
         await put(`report:${from}`, { text: res.advice, exercise: res.exercise || '', at: Date.now() });
         toast('주간 리포트가 도착했어요');
@@ -829,6 +858,15 @@ async function onAct(act, el) {
       return render();
     }
     case 'advice': return askAdvice();
+    case 'menstruation': { // one button: start → end on a later day; tapping a marked day again undoes that mark
+      const n = periodDay(state.date, await periodFlags());
+      const mark = await editDay(state.date, (d) => {
+        if (d.period) return void delete d.period;
+        return (d.period = n ? 'end' : 'start');
+      });
+      toast(mark === 'start' ? '생리 시작으로 표시했어요. 다음 AI 조언부터 반영돼요' : mark === 'end' ? '생리가 끝난 날로 표시했어요' : '표시를 지웠어요');
+      return render();
+    }
     case 'paste-ex': {
       try {
         const n = parseFloat((await navigator.clipboard.readText()).replace(/,/g, '').match(/\d+(\.\d+)?/)?.[0]);
