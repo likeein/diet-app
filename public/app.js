@@ -154,6 +154,7 @@ const logSlot = (date, slot) => api('/api/log', { date, slot }).catch(() => {});
 const RANGES = [['day', '일별'], ['week', '주간'], ['month', '월간']];
 const defaultRange = () => localStorage.defaultRange || 'day';
 const KEEP_OPTIONS = [['', '끄기'], ['3', '3개월'], ['6', '6개월'], ['12', '1년']];
+const WEIGHT_RANGES = [['1', '1개월'], ['3', '3개월'], ['', '전체']];
 const CLEAR_OPTIONS = [['1', '1개월'], ['3', '3개월'], ['6', '6개월'], ['12', '1년']];
 
 // Clears meals, photos, advice and period marks from the days `pick(date)` selects; weight stays.
@@ -566,20 +567,22 @@ async function viewWeight() {
     : '';
   const goal = state.profile.goal;
   const todayDay = await getDay(today());
-  let chart = '<p class="muted">체중을 기록하면 그래프가 그려져요.</p>';
-  if (points.length) {
-    const ws = [...points.map((p) => p.weight), goal];
+  const months = Number(localStorage.weightRange || 0); // 0 = 전체
+  const shown = months ? points.filter((p) => p.date >= monthsAgo(today(), months)) : points;
+  let chart = `<p class="muted">${points.length ? '이 기간에는 체중 기록이 없어요.' : '체중을 기록하면 그래프가 그려져요.'}</p>`;
+  if (shown.length) {
+    const ws = [...shown.map((p) => p.weight), goal];
     const lo = Math.min(...ws) - 1, hi = Math.max(...ws) + 1;
-    const x = (i) => (points.length === 1 ? 160 : 10 + (i / (points.length - 1)) * 300); // one weigh-in: a dot in the middle
+    const x = (i) => (shown.length === 1 ? 160 : 10 + (i / (shown.length - 1)) * 300); // one weigh-in: a dot in the middle
     const y = (w) => 10 + ((hi - w) / (hi - lo)) * 140;
     chart = `<svg class="chart" viewBox="0 0 320 170" role="img" aria-label="체중 변화 그래프">
       <line x1="10" x2="310" y1="${y(goal)}" y2="${y(goal)}" stroke="var(--ink-2)" stroke-dasharray="3 4"/>
       <text x="310" y="${y(goal) - 6}" text-anchor="end" font-size="11" fill="var(--muted)">목표 ${goal}kg</text>
-      <polyline fill="none" stroke="var(--accent)" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" points="${points.map((p, i) => `${x(i)},${y(p.weight)}`).join(' ')}"/>
-      ${points.map((p, i) => `<circle cx="${x(i)}" cy="${y(p.weight)}" r="${i === points.length - 1 ? 4.5 : 3}" fill="${swollen(p) ? 'var(--card)' : i === points.length - 1 ? 'var(--accent)' : 'var(--card)'}" stroke="${swollen(p) ? 'var(--muted)' : 'var(--accent)'}" stroke-width="2" ${swollen(p) ? 'stroke-dasharray="2 2"' : ''}/>`).join('')}
-      <text x="${x(0)}" y="166" font-size="11" fill="var(--muted)" text-anchor="${points.length === 1 ? 'middle' : 'start'}">${points[0].date.slice(5)}</text>
-      ${points.length > 1 ? `<text x="310" y="166" text-anchor="end" font-size="11" fill="var(--muted)">${points.at(-1).date.slice(5)}</text>` : ''}
-    </svg>${points.some(swollen) ? '<p class="muted">회색 점선 동그라미는 생리 기간 체중이에요. 붓기가 섞여 있어서 예상일 계산에서는 빼요.</p>' : ''}`;
+      <polyline fill="none" stroke="var(--accent)" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" points="${shown.map((p, i) => `${x(i)},${y(p.weight)}`).join(' ')}"/>
+      ${shown.map((p, i) => `<circle cx="${x(i)}" cy="${y(p.weight)}" r="${i === shown.length - 1 ? 4.5 : 3}" fill="${swollen(p) ? 'var(--card)' : i === shown.length - 1 ? 'var(--accent)' : 'var(--card)'}" stroke="${swollen(p) ? 'var(--muted)' : 'var(--accent)'}" stroke-width="2" ${swollen(p) ? 'stroke-dasharray="2 2"' : ''}/>`).join('')}
+      <text x="${x(0)}" y="166" font-size="11" fill="var(--muted)" text-anchor="${shown.length === 1 ? 'middle' : 'start'}">${shown[0].date.slice(5)}</text>
+      ${shown.length > 1 ? `<text x="310" y="166" text-anchor="end" font-size="11" fill="var(--muted)">${shown.at(-1).date.slice(5)}</text>` : ''}
+    </svg>${shown.some(swollen) ? '<p class="muted">회색 점선 동그라미는 생리 기간 체중이에요. 붓기가 섞여 있어서 예상일 계산에서는 빼요.</p>' : ''}`;
   }
   const togo = Math.round(((steady.at(-1)?.weight ?? now) - goal) * 10) / 10; // water weight must not look like lost progress
   const eta = goalEta(steady, goal);
@@ -598,6 +601,8 @@ async function viewWeight() {
       <label>체중 (kg)<input name="weight" type="number" inputmode="decimal" step="0.1" min="20" max="300" required value="${todayDay.weight ?? ''}"></label>
       <button class="btn primary">기록하기</button>
     </form>
+    <div class="seg">${WEIGHT_RANGES.map(([k, label]) =>
+      `<button data-act="weight-range" data-months="${k}" aria-pressed="${(localStorage.weightRange || '') === k}">${label}</button>`).join('')}</div>
     ${chart}
     <ul class="list">${[...points].reverse().slice(0, 14).map((p) => `<li><button data-act="goto" data-date="${p.date}"><span>${dateLabel(p.date)}${swollen(p) ? ' <span class="muted">· 생리</span>' : ''}</span><b>${p.weight}kg</b></button></li>`).join('')}</ul>`;
 }
@@ -859,6 +864,9 @@ async function onAct(act, el) {
     case 'theme':
       localStorage.theme = el.dataset.theme;
       applyTheme();
+      return render();
+    case 'weight-range':
+      localStorage.weightRange = el.dataset.months;
       return render();
     case 'clear-older': { // one-off, unlike keep-months which repeats on every launch
       const months = el.dataset.months;
