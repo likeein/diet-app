@@ -1,0 +1,955 @@
+import {
+  SLOTS, SLOT_NAMES, WATER_GOAL, newDay, normalizeDay, dailyTarget, dayKcal, entryKcal, buildPrompt, buildWeekPrompt,
+  dayStatus, summarize, dayMacros, proteinTarget, frequentFoods, lastMealAt, goalEta,
+} from './calc.js';
+import { guideHtml, SHORTCUT_RUN_URL, AISTUDIO_KEY_URL } from './guides.js';
+import { icon, THEMES, currentTheme, applyTheme } from './ui.js';
+
+// ---------- storage (IndexedDB, one key-value store; photos stay as Blobs) ----------
+const dbp = new Promise((resolve, reject) => {
+  const r = indexedDB.open('diet', 1);
+  r.onupgradeneeded = () => r.result.createObjectStore('kv');
+  r.onsuccess = () => resolve(r.result);
+  r.onerror = () => reject(r.error);
+});
+const tx = (mode, fn) =>
+  dbp.then((db) => new Promise((resolve, reject) => {
+    const t = db.transaction('kv', mode);
+    const req = fn(t.objectStore('kv'));
+    t.oncomplete = () => resolve(req.result);
+    t.onerror = () => reject(t.error);
+  }));
+const get = (k) => tx('readonly', (s) => s.get(k));
+const put = (k, v) => tx('readwrite', (s) => s.put(v, k));
+const allDays = async () => (await tx('readonly', (s) => s.getAll(IDBKeyRange.bound('day:', 'day:￿')))).map(normalizeDay);
+const getDay = async (date) => normalizeDay((await get(`day:${date}`)) || newDay(date));
+const saveDay = (day) => put(`day:${day.date}`, day);
+// Every read-modify-write of a day goes through this queue: several photos analysed at once
+// would otherwise each save their own copy of the day and erase the others' results.
+let dayQueue = Promise.resolve();
+function editDay(date, fn) {
+  const run = dayQueue.then(async () => {
+    const day = await getDay(date);
+    const out = await fn(day);
+    await saveDay(day);
+    return out;
+  });
+  dayQueue = run.catch(() => {});
+  return run;
+}
+
+// ---------- helpers ----------
+const $app = document.getElementById('app');
+const $dialog = document.getElementById('dialog');
+const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
+const fmt = (n) => Math.round(n).toLocaleString('ko-KR');
+const today = () => new Date().toLocaleDateString('sv-SE'); // YYYY-MM-DD in local time
+const nowHM = () => new Date().toTimeString().slice(0, 5);
+const shiftDate = (date, n) => {
+  const d = new Date(`${date}T12:00:00`);
+  d.setDate(d.getDate() + n);
+  return d.toLocaleDateString('sv-SE');
+};
+const dateLabel = (date) => new Date(`${date}T12:00:00`).toLocaleDateString('ko-KR', { month: 'long', day: 'numeric', weekday: 'short' });
+const photoUrls = new Map(); // shortcut: object URLs are never revoked; fine for a personal app's session
+const photoUrl = (e) => {
+  if (typeof e.photo === 'string') return e.photo; // new format; older photos are Blobs
+  if (!photoUrls.has(e.id)) photoUrls.set(e.id, URL.createObjectURL(e.photo));
+  return photoUrls.get(e.id);
+};
+const blobToDataUrl = (blob) => typeof blob === 'string' ? Promise.resolve(blob) : new Promise((resolve, reject) => {
+  const r = new FileReader();
+  r.onload = () => resolve(r.result);
+  r.onerror = () => reject(r.error);
+  r.readAsDataURL(blob);
+});
+const b64uToBytes = (s) => Uint8Array.from(atob(s.replace(/-/g, '+').replace(/_/g, '/')), (c) => c.charCodeAt(0));
+
+let toastTimer;
+function toast(msg) {
+  const t = document.getElementById('toast');
+  t.textContent = msg;
+  t.classList.add('show');
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => t.classList.remove('show'), Math.max(3500, msg.length * 90)); // long errors stay readable
+}
+
+async function shrinkPhoto(file) {
+  const url = URL.createObjectURL(file);
+  try {
+    const img = new Image();
+    img.src = url;
+    await img.decode();
+    const scale = Math.min(1, 1024 / Math.max(img.naturalWidth, img.naturalHeight));
+    const c = document.createElement('canvas');
+    c.width = Math.round(img.naturalWidth * scale);
+    c.height = Math.round(img.naturalHeight * scale);
+    c.getContext('2d').drawImage(img, 0, 0, c.width, c.height);
+    // A data-URL string, not a Blob: iOS home-screen apps lose Blobs stored in IndexedDB
+    // ("NotFoundError: The object can not be found here") while strings always read back.
+    return c.toDataURL('image/jpeg', 0.8);
+  } finally {
+    URL.revokeObjectURL(url);
+  }
+}
+
+// ---------- server ----------
+async function api(path, body) {
+  if (!localStorage.token && path !== '/api/claim') await claimToken();
+  const res = await fetch(path, {
+    method: body ? 'POST' : 'GET',
+    headers: { 'content-type': 'application/json', 'x-token': localStorage.token || '' },
+    body: body && JSON.stringify(body),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (res.status === 401) throw new Error('연결 코드가 맞지 않아요. 설정 → 연결 코드에서 다시 입력해 주세요.');
+  if (!res.ok) throw new Error(data.error || `서버 오류 (${res.status})`);
+  return data;
+}
+async function claimToken() {
+  const res = await fetch('/api/claim', { method: 'POST' });
+  if (res.status === 403) throw new Error('이 앱은 이미 다른 기기와 연결돼 있어요. 설정 → 연결 코드에서 코드를 입력해 주세요.');
+  if (!res.ok) throw new Error(`서버에 연결하지 못했어요 (${res.status})`);
+  localStorage.token = (await res.json()).token;
+}
+const logSlot = (date, slot) => api('/api/log', { date, slot }).catch(() => {}); // best effort: worst case is one extra reminder
+
+// ---------- state ----------
+const RANGES = [['day', '일별'], ['week', '주간'], ['month', '월간']];
+const defaultRange = () => localStorage.defaultRange || 'day';
+const state = { tab: 'today', date: today(), profile: null, range: defaultRange(), anchor: today(), editing: null };
+
+async function currentWeight() {
+  const days = (await allDays()).filter((d) => d.weight).sort((a, b) => a.date.localeCompare(b.date));
+  return days.at(-1)?.weight ?? state.profile.weight;
+}
+async function target() {
+  return dailyTarget({ ...state.profile, weight: await currentWeight() });
+}
+
+// ---------- AI ----------
+// The three days before `date`, so the coach sees whether you rested or trained lately.
+const recentExercise = async (date) =>
+  (await Promise.all([3, 2, 1].map((n) => getDay(shiftDate(date, -n))))).map((d) => ({ date: d.date, exercise: d.exercise }));
+const saveCoach = (d, res) => { d.advice = res.advice; d.exerciseAdvice = res.exercise || ''; };
+
+async function analyze(date, slot, id) {
+  const day = await getDay(date);
+  const entry = day.meals[slot].find((e) => e.id === id);
+  if (!entry) return;
+  const others = { ...day, meals: { ...day.meals, [slot]: day.meals[slot].filter((e) => e.id !== id) } };
+  try {
+    const prompt = buildPrompt({
+      profile: { ...state.profile, weight: await currentWeight() },
+      day: others,
+      target: await target(),
+      time: date === today() ? nowHM() : `${entry.time} (지난 날짜 기록)`,
+      newMeal: { slot, text: entry.text, hasPhoto: !!entry.photo },
+      recent: await recentExercise(date),
+    });
+    let image;
+    if (entry.photo) {
+      try {
+        image = (await blobToDataUrl(entry.photo)).split(',')[1];
+      } catch {
+        throw new Error('저장된 사진을 읽을 수 없어요. 이 기록을 삭제하고 사진을 다시 올려 주세요.');
+      }
+    }
+    const res = await api('/api/ai', { prompt, image });
+    await updateEntry(date, slot, id, (e, d) => {
+      const n = (v) => Math.max(0, Math.round(Number(v) || 0));
+      e.foods = res.foods.map((f) => ({ name: String(f.name), kcal: n(f.kcal), protein: n(f.protein), carbs: n(f.carbs), fat: n(f.fat) }));
+      e.status = 'done';
+      delete e.error;
+      saveCoach(d, res);
+    });
+  } catch (err) {
+    await updateEntry(date, slot, id, (e) => { e.status = 'error'; e.error = err.message; });
+    toast(err.message);
+  }
+}
+
+async function askAdvice() {
+  const date = state.date;
+  const day = await getDay(date);
+  try {
+    toast('AI가 조언을 쓰고 있어요…');
+    const res = await api('/api/ai', {
+      prompt: buildPrompt({ profile: { ...state.profile, weight: await currentWeight() }, day, target: await target(), time: nowHM(), newMeal: null, recent: await recentExercise(date) }),
+    });
+    await editDay(date, (d) => saveCoach(d, res));
+    render();
+  } catch (err) {
+    toast(err.message);
+  }
+}
+
+async function updateEntry(date, slot, id, fn) {
+  await editDay(date, (day) => {
+    const e = day.meals[slot].find((x) => x.id === id);
+    if (e) fn(e, day);
+  });
+  if (state.date === date) render();
+}
+
+// One analysis at a time: each sees the foods the previous ones found, and a batch of
+// photos stays under Gemini's free per-minute limit. analyze() never throws, so the chain holds.
+let aiQueue = Promise.resolve();
+
+async function addEntry(slot, fields) {
+  const date = state.date;
+  const entry = { id: crypto.randomUUID(), foods: [], status: 'pending', time: nowHM(), ...fields };
+  await editDay(date, (day) => { // saved before the AI call, so a failed analysis never loses the photo
+    day.meals[slot].push(entry);
+    day.skipped = day.skipped.filter((s) => s !== slot);
+  });
+  render();
+  logSlot(date, slot);
+  if (entry.status === 'pending') aiQueue = aiQueue.then(() => analyze(date, slot, entry.id)); // quick-add entries arrive already 'done'
+}
+
+// ---------- views ----------
+// Collapsible coach card; open/closed is remembered per card (`key`) across days and restarts.
+const coachCard = (key, title, food, exercise, actions) => {
+  const open = localStorage[`fold:${key}`] !== 'closed';
+  return `<details class="card advice" data-fold="${key}" ${open ? 'open' : ''}>
+    <summary><span class="label">${icon('spark', 14)}${title}</span>
+      <span class="preview muted">${esc(food)}</span>${icon('down', 18)}</summary>
+    <div class="coach-body">
+      <div><span class="kind">식사</span><p>${esc(food)}</p></div>
+      ${exercise ? `<div><span class="kind">운동</span><p>${esc(exercise)}</p></div>` : ''}
+      ${actions}
+    </div>
+  </details>`;
+};
+async function viewToday() {
+  const day = await getDay(state.date);
+  const goal = await target();
+  const budget = goal + (day.exercise || 0);
+  const eaten = dayKcal(day);
+  const left = budget - eaten;
+  const isToday = state.date === today();
+  const R = 102; // the plate's rim, between the dish edge (120) and the well (84)
+  const C = 2 * Math.PI * R;
+  const progress = Math.min(1, budget ? eaten / budget : 0);
+  const macros = dayMacros(day);
+  const pGoal = proteinTarget(await currentWeight());
+  const water = day.water || 0;
+
+  let fasting = '';
+  if (isToday) {
+    const last = lastMealAt([await getDay(shiftDate(state.date, -1)), day]);
+    const mins = last ? Math.floor((Date.now() - new Date(last)) / 60000) : -1;
+    if (mins >= 0) fasting = `마지막 식사 후 ${mins >= 60 ? `${Math.floor(mins / 60)}시간 ` : ''}${mins % 60}분째`;
+  }
+
+  const missing = [];
+  if (isToday) {
+    const now = nowHM();
+    for (const [slot, at] of [['lunch', '13:30'], ['dinner', '19:30']]) {
+      if (now >= at && !day.meals[slot].length && !day.skipped.includes(slot)) missing.push(SLOT_NAMES[slot]);
+    }
+  }
+
+  const entryHtml = (slot, e) => {
+    const names = e.status === 'pending' ? 'AI가 분석하고 있어요…' : e.foods.map((f) => f.name).join(', ') || e.text || '음식을 찾지 못했어요';
+    const kcal = e.status === 'error' ? '분석 실패 · 눌러서 다시 시도하거나 삭제' : e.status === 'pending' ? '' : `${fmt(entryKcal(e))} kcal`;
+    return `<button class="entry ${e.status}" data-act="open" data-slot="${slot}" data-id="${e.id}">
+      ${e.photo ? `<img src="${photoUrl(e)}" alt="">` : `<span class="thumb">${icon('pencil', 20)}</span>`}
+      <span class="what"><span class="names">${esc(names)}</span><span class="kcal">${esc(kcal)}</span></span>
+    </button>`;
+  };
+
+  const mealHtml = (slot) => {
+    const entries = day.meals[slot];
+    const skipped = day.skipped.includes(slot);
+    const sum = entries.reduce((a, e) => a + entryKcal(e), 0);
+    return `<li class="meal" data-slot="${slot}">
+      <div class="meal-head"><h2>${SLOT_NAMES[slot]}</h2><span class="muted">${entries.length ? `${fmt(sum)} kcal` : ''}</span></div>
+      ${entries.map((e) => entryHtml(slot, e)).join('')}
+      ${skipped
+        ? `<div class="row skipped">안 먹었어요 <button class="btn ghost" data-act="unskip" data-slot="${slot}">취소</button></div>`
+        : `<div class="row">
+            <button class="btn" data-act="photo" data-slot="${slot}">${icon('camera', 16)}사진</button>
+            <button class="btn" data-act="text" data-slot="${slot}">${icon('pencil', 16)}글로 적기</button>
+            <button class="btn" data-act="quick" data-slot="${slot}">${icon('star', 16)}자주 먹는</button>
+            ${!entries.length ? `<button class="btn ghost" data-act="skip" data-slot="${slot}">안 먹음</button>` : ''}
+          </div>`}
+    </li>`;
+  };
+
+  return `
+    <header class="day-head">
+      <button class="btn ghost icon" data-act="prev" aria-label="전날">${icon('left', 20)}</button>
+      <h1><label class="date-pick">${isToday ? '오늘 · ' : ''}${dateLabel(state.date)}${icon('down', 16)}
+        <input type="date" data-change="date" value="${state.date}" max="${today()}" aria-label="날짜를 골라 이동"></label></h1>
+      <button class="btn ghost icon" data-act="next" aria-label="다음날" ${isToday ? 'disabled' : ''}>${icon('right', 20)}</button>
+    </header>
+    ${missing.length ? `<div class="banner">${missing.join(', ')} 기록이 아직 없어요. 사진이나 글로 남겨 주세요</div>` : ''}
+    <section class="plate ${left < 0 ? 'over' : ''}" aria-label="남은 칼로리 ${fmt(left)}">
+      <svg viewBox="0 0 248 248" aria-hidden="true">
+        <circle class="dish" cx="124" cy="124" r="120"/>
+        <circle class="ring-bg" cx="124" cy="124" r="${R}" fill="none" stroke-width="10"/>
+        <circle class="ring" cx="124" cy="124" r="${R}" fill="none" stroke-width="10" transform="rotate(-90 124 124)"
+          stroke-dasharray="${C}" stroke-dashoffset="${C * (1 - progress)}"/>
+        <circle class="well" cx="124" cy="124" r="84"/>
+      </svg>
+      <div class="center">
+        <div class="left">${fmt(Math.abs(left))}</div>
+        <div class="muted">${left < 0 ? 'kcal 초과' : 'kcal 남음'}</div>
+      </div>
+    </section>
+    <div class="budget">
+      <span>먹은 양<b>${fmt(eaten)}</b></span>
+      <span>목표<b>${fmt(goal)}</b></span>
+      <span>운동<b>+${fmt(day.exercise || 0)}</b></span>
+    </div>
+    <div class="card macros">
+      <div class="protein">
+        <span>단백질 <b>${macros.protein}</b> / ${pGoal}g</span>
+        <span class="bar" role="progressbar" aria-label="단백질" aria-valuenow="${macros.protein}" aria-valuemax="${pGoal}"><i style="width:${Math.min(100, (macros.protein / pGoal) * 100)}%"></i></span>
+      </div>
+      <div class="meta muted">
+        <span>탄수화물 ${macros.carbs}g · 지방 ${macros.fat}g</span>
+        ${fasting ? `<span>${icon('clock', 14)}${fasting}</span>` : ''}
+      </div>
+    </div>
+    ${coachCard('coach', '오늘의 AI 코치', day.advice || '식사를 기록하면 다음 끼니를 추천해 드려요', day.exerciseAdvice,
+      '<button class="btn ghost" data-act="advice">조언 다시 받기</button>')}
+    <ul class="meals">${SLOTS.map(mealHtml).join('')}</ul>
+    <section class="card tile">
+      <div class="tile-head"><h2>운동</h2><b>${fmt(day.exercise || 0)} kcal</b></div>
+      <p class="muted">애플 건강 앱의 오늘 활동 칼로리를 가져와요</p>
+      <div class="row">
+        <a class="btn" href="${SHORTCUT_RUN_URL}">1. 단축어 실행</a>
+        <button class="btn primary" data-act="paste-ex">2. 붙여넣기</button>
+      </div>
+      <div class="row">
+        <button class="btn ghost" data-act="edit-ex">직접 입력</button>
+        <button class="btn ghost" data-act="guide" data-guide="shortcut">단축어 만드는 방법</button>
+      </div>
+    </section>
+    <section class="card tile">
+      <div class="tile-head"><h2>물</h2><b>${water} / ${WATER_GOAL}잔</b></div>
+      <div class="row" style="justify-content:space-between">
+        <div class="cups" aria-hidden="true">${Array.from({ length: Math.max(WATER_GOAL, water) }, (_, i) => `<i class="${i < water ? 'on' : ''}"></i>`).join('')}</div>
+        <div class="row">
+          <button class="btn icon" data-act="water" data-step="-1" aria-label="물 한 잔 빼기" ${water ? '' : 'disabled'}>${icon('minus', 16)}</button>
+          <button class="btn primary" data-act="water" data-step="1">${icon('plus', 16)}한 잔</button>
+        </div>
+      </div>
+      <p class="muted">한 잔 250ml</p>
+    </section>`;
+}
+
+function dailyList(all) {
+  const days = all
+    .filter((d) => SLOTS.some((s) => d.meals[s].length) || d.skipped.length || d.weight || d.exercise)
+    .sort((a, b) => b.date.localeCompare(a.date));
+  if (!days.length) return '<p class="muted">아직 기록이 없어요. 오늘 첫 끼니를 남겨 보세요.</p>';
+  return `<ul class="list">${days.map((d) => {
+    const photos = SLOTS.flatMap((s) => d.meals[s]).filter((e) => e.photo).slice(0, 4);
+    return `<li><button data-act="goto" data-date="${d.date}">
+      <span><b>${dateLabel(d.date)}</b><br><span class="muted">${fmt(dayKcal(d))} kcal${d.exercise ? ` · 운동 ${fmt(d.exercise)}` : ''}${d.weight ? ` · ${d.weight}kg` : ''}</span></span>
+      <span class="thumbs">${photos.map((e) => `<img src="${photoUrl(e)}" alt="">`).join('')}</span>
+    </button></li>`;
+  }).join('')}</ul>`;
+}
+
+const WEEKDAYS = ['월', '화', '수', '목', '금', '토', '일'];
+const shortDate = (date) => `${+date.slice(5, 7)}월 ${+date.slice(8)}일`;
+const datesFrom = (from, n) => Array.from({ length: n }, (_, i) => shiftDate(from, i));
+
+function periodOf(range, anchor) {
+  if (range === 'week') {
+    const from = shiftDate(anchor, -((new Date(`${anchor}T12:00:00`).getDay() + 6) % 7)); // Monday
+    return { list: datesFrom(from, 7), label: `${shortDate(from)} ~ ${shortDate(shiftDate(from, 6))}` };
+  }
+  const [y, m] = anchor.split('-').map(Number);
+  return { list: datesFrom(`${anchor.slice(0, 8)}01`, new Date(y, m, 0).getDate()), label: `${y}년 ${m}월` };
+}
+
+function weekChart(list, byDate, goal) {
+  const kcals = list.map((d) => (byDate[d] ? dayKcal(byDate[d]) : 0));
+  const max = Math.max(goal * 1.4, ...kcals);
+  const y = (v) => 150 - (v / max) * 130;
+  const slot = 320 / 7;
+  return `<svg class="chart" viewBox="0 0 320 180" role="img" aria-label="주간 섭취 칼로리 그래프">
+    ${list.map((d, i) => {
+      const status = dayStatus(byDate[d], goal);
+      const x = i * slot + 8;
+      const w = slot - 16;
+      return `<g data-act="goto" data-date="${d}" style="cursor:pointer">
+        <rect x="${i * slot}" y="0" width="${slot}" height="180" fill="transparent"/>
+        ${status === 'none'
+          ? `<rect x="${x}" y="146" width="${w}" height="4" rx="2" fill="var(--line)"/>`
+          : `<rect x="${x}" y="${y(kcals[i])}" width="${w}" height="${150 - y(kcals[i])}" rx="4"
+               fill="${status === 'over' ? 'var(--neg)' : d === today() ? 'var(--accent)' : '#D8CFC2'}"/>
+             <text x="${x + w / 2}" y="${y(kcals[i]) - 6}" text-anchor="middle" font-size="9" fill="var(--muted)">${fmt(kcals[i])}</text>`}
+        <text x="${x + w / 2}" y="170" text-anchor="middle" font-size="12" fill="${d === today() ? 'var(--ink)' : 'var(--muted)'}" font-weight="${d === today() ? 600 : 400}">${WEEKDAYS[i]}</text>
+      </g>`;
+    }).join('')}
+    <line x1="0" x2="320" y1="${y(goal)}" y2="${y(goal)}" stroke="var(--ink-2)" stroke-width="1" stroke-dasharray="3 4" pointer-events="none"/>
+    <text x="318" y="${y(goal) - 5}" text-anchor="end" font-size="10" fill="var(--muted)" pointer-events="none">목표 ${fmt(goal)}</text>
+  </svg>`;
+}
+
+function monthGrid(list, byDate, goal) {
+  const lead = (new Date(`${list[0]}T12:00:00`).getDay() + 6) % 7;
+  const now = today();
+  return `<div class="cal">
+    ${WEEKDAYS.map((w) => `<span class="wd">${w}</span>`).join('')}
+    ${'<span></span>'.repeat(lead)}
+    ${list.map((d) => {
+      const day = byDate[d];
+      const status = dayStatus(day, goal);
+      // A tiny plate per day: how full it got against the goal (the app's signature ring).
+      const share = status === 'none' ? 0 : Math.min(1, dayKcal(day) / goal);
+      const c = 2 * Math.PI * 9;
+      return `<button class="cal-day ${status} ${d === now ? 'today' : ''}" data-act="goto" data-date="${d}" ${d > now ? 'disabled' : ''}
+        aria-label="${shortDate(d)} ${status === 'none' ? '기록 없음' : `${fmt(dayKcal(day))}kcal`}">
+        <span>${+d.slice(8)}</span>
+        <svg viewBox="0 0 24 24" aria-hidden="true"><circle class="mini-bg" cx="12" cy="12" r="9" fill="none" stroke-width="3"/>
+          ${share ? `<circle class="mini" cx="12" cy="12" r="9" fill="none" stroke-width="3" transform="rotate(-90 12 12)" stroke-dasharray="${c}" stroke-dashoffset="${c * (1 - share)}"/>` : ''}</svg>
+      </button>`;
+    }).join('')}
+  </div>`;
+}
+
+async function viewHistory() {
+  const all = await allDays();
+  const seg = `<div class="seg">${RANGES.map(([k, label]) =>
+    `<button data-act="range" data-range="${k}" aria-pressed="${state.range === k}">${label}</button>`).join('')}</div>`;
+  if (state.range === 'day') return `<h1>기록</h1>${seg}${dailyList(all)}`;
+
+  const byDate = Object.fromEntries(all.map((d) => [d.date, d]));
+  const goal = await target(); // shortcut: past days use today's target; fine while weight changes slowly
+  const { list, label } = periodOf(state.range, state.anchor);
+  const s = summarize(list.map((d) => byDate[d]).filter(Boolean), goal);
+  const wc = s.weightChange === null ? '-' : `${s.weightChange > 0 ? '+' : ''}${s.weightChange}kg`;
+  const report = state.range === 'week' ? await get(`report:${list[0]}`) : null;
+  const reportHtml = state.range !== 'week' ? '' : coachCard('week', '주간 리포트',
+    report ? report.text : '이번 주 기록을 돌아보고 다음 주에 실천할 팁을 알려 드려요', report?.exercise,
+    `<button class="btn ghost" data-act="week-report" data-from="${list[0]}" ${s.logged ? '' : 'disabled'}>${report ? '리포트 다시 받기' : 'AI 주간 리포트 받기'}</button>`);
+  return `<h1>기록</h1>${seg}
+    <header class="day-head">
+      <button class="btn ghost icon" data-act="period" data-step="-1" aria-label="이전">${icon('left', 20)}</button>
+      <h2>${label}</h2>
+      <button class="btn ghost icon" data-act="period" data-step="1" aria-label="다음" ${list.includes(today()) ? 'disabled' : ''}>${icon('right', 20)}</button>
+    </header>
+    <dl class="stats">
+      <div><dt>하루 평균</dt><dd>${s.logged ? `${fmt(s.avg)} kcal` : '-'}</dd></div>
+      <div><dt>목표 지킨 날</dt><dd>${s.kept} / ${s.logged}일</dd></div>
+      <div><dt>운동 합계</dt><dd>${fmt(s.exercise)} kcal</dd></div>
+      <div><dt>체중 변화</dt><dd>${wc}</dd></div>
+    </dl>
+    ${state.range === 'week' ? weekChart(list, byDate, goal) : monthGrid(list, byDate, goal)}
+    ${reportHtml}
+    <p class="muted">${state.range === 'week' ? '빨간 막대는 목표를 넘긴 날, 테마색 막대는 오늘이에요.' : '동그라미가 찰수록 목표에 가깝게 먹은 날이에요. 빨간색은 목표를 넘긴 날이에요.'} 운동한 만큼 그날 목표가 늘어나요. 날짜를 누르면 그날 기록으로 가요.</p>`;
+}
+
+async function viewWeight() {
+  const points = (await allDays()).filter((d) => d.weight).sort((a, b) => a.date.localeCompare(b.date));
+  const now = points.at(-1)?.weight ?? state.profile.weight;
+  const goal = state.profile.goal;
+  const todayDay = await getDay(today());
+  let chart = '<p class="muted">체중을 두 번 이상 기록하면 그래프가 그려져요.</p>';
+  if (points.length >= 2) {
+    const ws = [...points.map((p) => p.weight), goal];
+    const lo = Math.min(...ws) - 1, hi = Math.max(...ws) + 1;
+    const x = (i) => 10 + (i / (points.length - 1)) * 300;
+    const y = (w) => 10 + ((hi - w) / (hi - lo)) * 140;
+    chart = `<svg class="chart" viewBox="0 0 320 170" role="img" aria-label="체중 변화 그래프">
+      <line x1="10" x2="310" y1="${y(goal)}" y2="${y(goal)}" stroke="var(--ink-2)" stroke-dasharray="3 4"/>
+      <text x="310" y="${y(goal) - 6}" text-anchor="end" font-size="11" fill="var(--muted)">목표 ${goal}kg</text>
+      <polyline fill="none" stroke="var(--accent)" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" points="${points.map((p, i) => `${x(i)},${y(p.weight)}`).join(' ')}"/>
+      ${points.map((p, i) => `<circle cx="${x(i)}" cy="${y(p.weight)}" r="${i === points.length - 1 ? 4.5 : 3}" fill="${i === points.length - 1 ? 'var(--accent)' : 'var(--card)'}" stroke="var(--accent)" stroke-width="2"/>`).join('')}
+      <text x="10" y="166" font-size="11" fill="var(--muted)">${points[0].date.slice(5)}</text>
+      <text x="310" y="166" text-anchor="end" font-size="11" fill="var(--muted)">${points.at(-1).date.slice(5)}</text>
+    </svg>`;
+  }
+  const togo = Math.round((now - goal) * 10) / 10;
+  const eta = goalEta(points, goal);
+  const etaText = eta.date
+    ? `지금 추세(주 ${eta.perWeek}kg)라면 <b>${new Date(`${eta.date}T12:00:00`).toLocaleDateString('ko-KR', { year: 'numeric', month: 'long', day: 'numeric' })}</b>쯤 목표에 도달해요.`
+    : {
+        'more-data': '1주 이상에 걸쳐 3번 넘게 체중을 기록하면 목표 달성 예상일을 알려 드려요.',
+        'not-losing': `최근 4주 추세가 주 ${eta.perWeek > 0 ? '+' : ''}${eta.perWeek}kg이라 아직 예상일을 계산할 수 없어요.`,
+      }[eta.reason] || '';
+  return `<h1>체중</h1>
+    <p>지금 <b>${now}kg</b> · ${togo > 0 ? `목표까지 ${togo}kg 남았어요` : '목표에 도달했어요'}</p>
+    ${etaText ? `<p class="muted">${etaText}</p>` : ''}
+    <form class="stack" data-form="weight">
+      <label>날짜<input name="date" type="date" required value="${today()}" max="${today()}"></label>
+      <label>체중 (kg)<input name="weight" type="number" inputmode="decimal" step="0.1" min="20" max="300" required value="${todayDay.weight ?? ''}"></label>
+      <button class="btn primary">기록하기</button>
+    </form>
+    ${chart}
+    <ul class="list">${[...points].reverse().slice(0, 14).map((p) => `<li><button data-act="goto" data-date="${p.date}"><span>${dateLabel(p.date)}</span><b>${p.weight}kg</b></button></li>`).join('')}</ul>`;
+}
+
+const profileForm = (p = {}, submit) => `
+  <form class="stack" data-form="profile">
+    <label>성별<select name="sex" required>
+      <option value="f" ${p.sex === 'f' ? 'selected' : ''}>여성</option>
+      <option value="m" ${p.sex === 'm' ? 'selected' : ''}>남성</option>
+    </select></label>
+    <label>나이<input name="age" type="number" inputmode="numeric" min="10" max="100" required value="${p.age ?? ''}"></label>
+    <label>키 (cm)<input name="height" type="number" inputmode="decimal" step="0.1" min="100" max="230" required value="${p.height ?? ''}"></label>
+    <label>시작 몸무게 (kg)<input name="weight" type="number" inputmode="decimal" step="0.1" min="20" max="300" required value="${p.weight ?? ''}"></label>
+    <label>목표 몸무게 (kg)<input name="goal" type="number" inputmode="decimal" step="0.1" min="20" max="300" required value="${p.goal ?? ''}"></label>
+    <div class="row">
+      <button class="btn primary">${submit}</button>
+      ${p.sex ? '<button type="button" class="btn ghost" data-act="edit" data-what="">취소</button>' : ''}
+    </div>
+  </form>`;
+
+function viewSetup() {
+  return `<h1>시작하기</h1>
+    <p class="muted">하루에 먹어도 되는 칼로리를 계산하려고 아래 정보가 필요해요. 정보는 이 휴대폰에만 저장돼요.</p>
+    ${profileForm({}, '시작하기')}`;
+}
+
+async function viewSettings() {
+  const standalone = navigator.standalone || matchMedia('(display-mode: standalone)').matches;
+  const pushOk = 'PushManager' in window && 'Notification' in window;
+  const perm = pushOk ? Notification.permission : 'unsupported';
+  const status = await api('/api/check').catch((err) => ({ error: err.message }));
+  const p = state.profile;
+  const keyForm = state.editing === 'key' || !status.hasKey;
+  return `<h1>설정</h1>
+    <section class="block"><h2>AI 키 (Gemini)</h2>
+      ${!keyForm
+        ? `<p class="row">${icon('check', 18)}등록돼 있어요</p><div><button class="btn" data-act="edit" data-what="key">키 바꾸기</button></div>`
+        : `<p class="muted">${status.error ? esc(status.error) : '처음 한 번만 하면 돼요. 구글 계정만 있으면 무료예요. 키는 휴대폰이 아니라 내 서버에만 저장돼요.'}</p>
+          <div class="row">
+            <button class="btn" data-act="guide" data-guide="key">${icon('book', 16)}그림으로 보는 방법</button>
+            <a class="btn" href="${AISTUDIO_KEY_URL}" target="_blank" rel="noopener">AI Studio 열기</a>
+          </div>
+          <form class="stack" data-form="gemini">
+            <div class="row nowrap">
+              <input name="key" type="password" autocomplete="off" placeholder="AIza로 시작하는 키" required aria-label="Gemini API 키">
+              <button type="button" class="btn" data-act="paste-key">붙여넣기</button>
+            </div>
+            <div class="row">
+              <button class="btn primary">키 저장</button>
+              ${status.hasKey ? '<button type="button" class="btn ghost" data-act="edit" data-what="">취소</button>' : ''}
+            </div>
+          </form>`}
+    </section>
+    <section class="block"><h2>내 정보</h2>
+      ${state.editing === 'profile'
+        ? profileForm(p, '저장')
+        : `<dl class="info">
+            <div><dt>성별</dt><dd>${p.sex === 'm' ? '남성' : '여성'}</dd></div>
+            <div><dt>나이</dt><dd>${p.age}세</dd></div>
+            <div><dt>키</dt><dd>${p.height}cm</dd></div>
+            <div><dt>시작 몸무게</dt><dd>${p.weight}kg</dd></div>
+            <div><dt>목표 몸무게</dt><dd>${p.goal}kg</dd></div>
+            <div><dt>하루 목표</dt><dd>${fmt(await target())} kcal</dd></div>
+          </dl>
+          <button class="btn" data-act="edit" data-what="profile">수정</button>`}
+    </section>
+    <section class="block"><h2>점심·저녁 알림</h2>
+      <p class="muted">13:30, 19:30까지 기록이 없으면 알려 드려요.
+      ${!standalone ? '<br>알림은 Safari의 공유 버튼 → "홈 화면에 추가"로 설치한 앱에서만 켤 수 있어요.' : ''}
+      ${perm === 'granted' ? '<br>알림이 켜져 있어요.' : perm === 'denied' ? '<br>알림이 차단돼 있어요. 아이폰 설정 → 알림 → 다이어트에서 허용해 주세요.' : ''}</p>
+      <div class="row">
+        <button class="btn primary" data-act="push-on" ${pushOk ? '' : 'disabled'}>알림 켜기</button>
+        <button class="btn" data-act="push-test" ${perm === 'granted' ? '' : 'disabled'}>테스트 알림 보내기</button>
+      </div>
+    </section>
+    <section class="block"><h2>테마 색</h2>
+      <div class="swatches">${THEMES.map((t) => `<button class="swatch" data-act="theme" data-theme="${t.id}" aria-pressed="${currentTheme().id === t.id}">
+        <span style="background:${t.accent}">${currentTheme().id === t.id ? icon('check', 18) : ''}</span>${t.name}</button>`).join('')}</div>
+    </section>
+    <section class="block"><h2>기록 화면 기본 보기</h2>
+      <p class="muted">기록 탭을 열 때 처음 보여 줄 화면이에요.</p>
+      <div class="seg">${RANGES.map(([k, label]) =>
+        `<button data-act="default-range" data-range="${k}" aria-pressed="${defaultRange() === k}">${label}</button>`).join('')}</div>
+    </section>
+    <section class="block"><h2>운동 칼로리 단축어</h2>
+      <p class="muted">애플 건강 앱의 오늘 활동 칼로리를 가져오는 단축어예요. 아이폰 '단축어' 앱에서 한 번만 만들어 두세요.</p>
+      <div class="row">
+        <button class="btn" data-act="guide" data-guide="shortcut">${icon('book', 16)}그림으로 보는 방법</button>
+        <a class="btn" href="${SHORTCUT_RUN_URL}">단축어 실행해 보기</a>
+      </div>
+    </section>
+    <section class="block"><h2>연결 코드</h2>
+      <p class="muted">앱을 다시 설치하거나 다른 기기에서 쓸 때 입력하는 코드예요. 다른 사람에게 알려 주지 마세요.</p>
+      ${localStorage.token ? `<p><code>${esc(localStorage.token)}</code></p>` : '<p class="muted">아직 연결되지 않았어요. 첫 식사를 기록하면 자동으로 연결돼요.</p>'}
+      <div class="row">
+        ${localStorage.token ? '<button class="btn" data-act="copy-token">복사</button>' : ''}
+        <button class="btn" data-act="enter-token">코드 입력</button>
+      </div>
+    </section>
+    <section class="block"><h2>백업</h2>
+      <p class="muted">기록과 사진은 이 휴대폰에만 있어요. 가끔 내보내서 파일 앱이나 아이클라우드에 저장해 두세요.</p>
+      <div class="row">
+        <button class="btn" data-act="export">내보내기</button>
+        <button class="btn" data-act="import">가져오기</button>
+      </div>
+    </section>`;
+}
+
+async function render() {
+  const tabs = document.getElementById('tabs');
+  tabs.hidden = !state.profile;
+  for (const b of tabs.querySelectorAll('button')) {
+    if (b.dataset.tab === state.tab) b.setAttribute('aria-current', 'page');
+    else b.removeAttribute('aria-current');
+  }
+  const view = !state.profile ? viewSetup : { today: viewToday, history: viewHistory, weight: viewWeight, settings: viewSettings }[state.tab];
+  $app.innerHTML = await view();
+}
+
+// ---------- dialogs ----------
+function openTextDialog(slot) {
+  $dialog.innerHTML = `<form method="dialog" class="stack" data-form="text" data-slot="${slot}">
+    <h2>${SLOT_NAMES[slot]} 기록</h2>
+    <label>무엇을 얼마나 드셨나요?<textarea name="text" required placeholder="예: 김치찌개 1인분, 공깃밥 반 공기, 계란말이 2조각"></textarea></label>
+    <div class="row"><button class="btn primary">AI로 칼로리 계산</button><button class="btn ghost" value="cancel" formnovalidate>닫기</button></div>
+  </form>`;
+  $dialog.showModal();
+}
+
+async function openEntryDialog(slot, id) {
+  const day = await getDay(state.date);
+  const e = day.meals[slot].find((x) => x.id === id);
+  if (!e) return;
+  // Macros ride along in hidden inputs so editing a name or kcal keeps the AI's grams.
+  const foodRow = (f = { name: '', kcal: '' }) => `<div class="food-row">
+    <input name="name" placeholder="음식" value="${esc(f.name)}" aria-label="음식 이름">
+    <input name="kcal" type="number" inputmode="numeric" min="0" placeholder="kcal" value="${esc(f.kcal)}" aria-label="칼로리">
+    <button type="button" class="btn ghost" data-act="row-del" aria-label="이 음식 빼기">✕</button>
+    ${['protein', 'carbs', 'fat'].map((k) => `<input type="hidden" name="${k}" value="${esc(f[k] ?? 0)}">`).join('')}
+    ${f.protein || f.carbs || f.fat ? `<span class="muted macro-line">단백질 ${esc(f.protein ?? 0)}g · 탄수 ${esc(f.carbs ?? 0)}g · 지방 ${esc(f.fat ?? 0)}g</span>` : ''}
+  </div>`;
+  $dialog.innerHTML = `<form method="dialog" data-form="entry" data-slot="${slot}" data-id="${id}">
+    <h2>${SLOT_NAMES[slot]} · ${esc(e.time)}</h2>
+    ${e.photo ? `<img src="${photoUrl(e)}" alt="식사 사진">` : ''}
+    ${e.text ? `<p>${esc(e.text)}</p>` : ''}
+    ${e.status === 'error' ? `<p class="banner">분석하지 못했어요: ${esc(e.error)}<br>아래에서 <b>AI로 다시 계산</b>하거나, 음식과 칼로리를 직접 적어 저장하거나, <b>삭제</b>할 수 있어요.</p>` : ''}
+    <p class="muted">AI 추정치예요. 틀린 칼로리는 직접 고쳐 주세요.</p>
+    <div id="food-rows">${(e.foods.length ? e.foods : [undefined]).map(foodRow).join('')}</div>
+    <button type="button" class="btn ghost" data-act="row-add">+ 음식 추가</button>
+    <div class="row" style="margin-top:12px">
+      <button class="btn primary" value="save">저장</button>
+      <button type="button" class="btn" data-act="reanalyze">AI로 다시 계산</button>
+      <button type="button" class="btn danger" data-act="delete-entry">삭제</button>
+      <button class="btn ghost" value="cancel" formnovalidate>닫기</button>
+    </div>
+  </form>`;
+  $dialog.showModal();
+  $dialog.querySelector('[data-act="row-add"]').onclick = () =>
+    document.getElementById('food-rows').insertAdjacentHTML('beforeend', foodRow());
+}
+
+let quickList = [];
+async function openQuickDialog(slot) {
+  quickList = frequentFoods(await allDays());
+  $dialog.innerHTML = `<h2>${SLOT_NAMES[slot]}: 자주 먹는 음식</h2>
+    ${quickList.length
+      ? `<p class="muted">누르면 바로 기록돼요. AI를 쓰지 않아서 무료 사용량도 아껴요.</p>
+         <ul class="list">${quickList.map((f, i) => `<li><button data-act="quick-add" data-slot="${slot}" data-i="${i}">
+           <span>${esc(f.name)}<br><span class="muted">${f.count}번 먹음${f.protein ? ` · 단백질 ${f.protein}g` : ''}</span></span>
+           <b>${fmt(f.kcal)} kcal</b></button></li>`).join('')}</ul>`
+      : '<p class="muted">아직 기록한 음식이 없어요. 사진이나 글로 몇 번 기록하면 여기에 모여요.</p>'}
+    <button class="btn" data-act="close-dialog">닫기</button>`;
+  $dialog.showModal();
+}
+
+// ---------- events ----------
+let photoSlot = null;
+document.getElementById('photo-input').addEventListener('change', async (ev) => {
+  const files = [...ev.target.files];
+  ev.target.value = '';
+  if (!files.length || !photoSlot) return;
+  if (files.length > 1) toast(`사진 ${files.length}장을 차례로 분석할게요`);
+  let failed = 0;
+  for (const file of files) {
+    try {
+      await addEntry(photoSlot, { photo: await shrinkPhoto(file) });
+    } catch {
+      failed++;
+    }
+  }
+  if (failed) toast(`사진 ${failed}장을 읽지 못했어요. 다른 사진으로 다시 시도해 주세요.`);
+});
+
+document.getElementById('import-input').addEventListener('change', async (ev) => {
+  const file = ev.target.files[0];
+  ev.target.value = '';
+  if (!file) return;
+  try {
+    const data = JSON.parse(await file.text());
+    if (!Array.isArray(data.days)) throw new Error();
+    if (!confirm(`백업 파일의 ${data.days.length}일치 기록을 불러올까요? 같은 날짜의 기록은 백업 내용으로 바뀌어요.`)) return;
+    for (const d of data.days.map(normalizeDay)) {
+      await saveDay(d); // photos stay data-URL strings, the format the app stores now
+    }
+    if (data.profile) await put('profile', (state.profile = data.profile));
+    toast('백업을 불러왔어요');
+    render();
+  } catch {
+    toast('백업 파일을 읽지 못했어요. 이 앱에서 내보낸 파일인지 확인해 주세요.');
+  }
+});
+
+document.getElementById('tabs').addEventListener('click', (ev) => {
+  const tab = ev.target.closest('button')?.dataset.tab;
+  if (!tab) return;
+  state.tab = tab;
+  state.editing = null;
+  if (tab === 'today') state.date = today();
+  if (tab === 'history') Object.assign(state, { range: defaultRange(), anchor: today() });
+  render();
+  scrollTo(0, 0);
+});
+
+async function onAct(act, el) {
+  const slot = el.dataset.slot;
+  switch (act) {
+    case 'prev': state.date = shiftDate(state.date, -1); return render();
+    case 'next': state.date = shiftDate(state.date, 1); return render();
+    case 'goto': state.date = el.dataset.date; state.tab = 'today'; render(); return scrollTo(0, 0);
+    case 'range': state.range = el.dataset.range; state.anchor = today(); return render();
+    case 'period': {
+      const step = +el.dataset.step;
+      const [y, m] = state.anchor.split('-').map(Number);
+      state.anchor = state.range === 'week' ? shiftDate(state.anchor, 7 * step) : new Date(y, m - 1 + step, 1).toLocaleDateString('sv-SE');
+      return render();
+    }
+    case 'photo': photoSlot = slot; return document.getElementById('photo-input').click();
+    case 'text': return openTextDialog(slot);
+    case 'quick': return openQuickDialog(slot);
+    case 'quick-add': {
+      const { count, ...food } = quickList[+el.dataset.i];
+      await addEntry(slot, { foods: [food], status: 'done' });
+      return toast(`${food.name}을(를) ${SLOT_NAMES[slot]}에 기록했어요`);
+    }
+    case 'close-dialog': return $dialog.close();
+    case 'edit': state.editing = el.dataset.what || null; return render();
+    case 'theme':
+      localStorage.theme = el.dataset.theme;
+      applyTheme();
+      return render();
+    case 'default-range':
+      localStorage.defaultRange = el.dataset.range;
+      toast(`기록 화면을 ${RANGES.find(([k]) => k === el.dataset.range)[1]}로 먼저 보여 드릴게요`);
+      return render();
+    case 'guide':
+      $dialog.innerHTML = guideHtml(el.dataset.guide);
+      $dialog.showModal();
+      return $dialog.scrollTo(0, 0);
+    case 'paste-key': {
+      try {
+        el.closest('form').querySelector('[name="key"]').value = (await navigator.clipboard.readText()).trim();
+      } catch {
+        toast('붙여넣지 못했어요. 입력칸을 길게 눌러 붙여넣어 주세요.');
+      }
+      return;
+    }
+    case 'water':
+      await editDay(state.date, (day) => { day.water = Math.max(0, (day.water || 0) + +el.dataset.step); });
+      return render();
+    case 'week-report': {
+      const from = el.dataset.from;
+      const list = datesFrom(from, 7);
+      const days = await Promise.all(list.filter((d) => d <= today()).map(getDay));
+      toast('AI가 한 주를 돌아보고 있어요…');
+      try {
+        const res = await api('/api/ai', {
+          prompt: buildWeekPrompt({ profile: { ...state.profile, weight: await currentWeight() }, target: await target(), days, label: `${shortDate(from)} ~ ${shortDate(list[6])}` }),
+        });
+        await put(`report:${from}`, { text: res.advice, exercise: res.exercise || '', at: Date.now() });
+        toast('주간 리포트가 도착했어요');
+        return render();
+      } catch (err) {
+        return toast(err.message);
+      }
+    }
+    case 'open': return openEntryDialog(slot, el.dataset.id); // failed entries too: retry, fix by hand or delete
+    case 'skip':
+    case 'unskip': {
+      await editDay(state.date, (day) => {
+        day.skipped = act === 'skip' ? [...day.skipped, slot] : day.skipped.filter((s) => s !== slot);
+      });
+      if (act === 'skip') logSlot(state.date, slot);
+      return render();
+    }
+    case 'advice': return askAdvice();
+    case 'paste-ex': {
+      try {
+        const n = parseFloat((await navigator.clipboard.readText()).replace(/,/g, '').match(/\d+(\.\d+)?/)?.[0]);
+        if (!(n >= 0)) throw new Error();
+        return setExercise(n);
+      } catch {
+        return toast('클립보드에서 숫자를 찾지 못했어요. "단축어 실행"을 먼저 눌러 주세요. 단축어가 없다면 "만드는 방법"을 보세요.');
+      }
+    }
+    case 'edit-ex': {
+      const v = prompt('오늘 활동 칼로리 (kcal)', (await getDay(state.date)).exercise || '');
+      if (v !== null && Number(v) >= 0) return setExercise(Number(v));
+      return;
+    }
+    case 'row-del': return el.closest('.food-row').remove();
+    case 'reanalyze':
+    case 'delete-entry': {
+      const form = el.closest('form');
+      const { slot: s, id } = form.dataset;
+      $dialog.close();
+      if (act === 'reanalyze') {
+        await updateEntry(state.date, s, id, (x) => { x.status = 'pending'; });
+        return analyze(state.date, s, id);
+      }
+      if (!confirm('이 기록을 삭제할까요?')) return;
+      await editDay(state.date, (day) => { day.meals[s] = day.meals[s].filter((x) => x.id !== id); });
+      return render();
+    }
+    case 'push-on': {
+      try {
+        const perm = await Notification.requestPermission();
+        if (perm !== 'granted') throw new Error('알림 권한이 꺼져 있어요. 아이폰 설정 → 알림에서 허용해 주세요.');
+        const reg = await navigator.serviceWorker.ready;
+        const { key } = await api('/api/vapid');
+        await (await reg.pushManager.getSubscription())?.unsubscribe();
+        const sub = await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: b64uToBytes(key) });
+        await api('/api/subscribe', { subscription: sub.toJSON() });
+        toast('알림을 켰어요');
+      } catch (err) {
+        toast(err.message || '알림을 켜지 못했어요');
+      }
+      return render();
+    }
+    case 'push-test': {
+      try {
+        const { result } = await api('/api/test-push', {});
+        toast(result === 'no-subscription' ? '먼저 알림을 켜 주세요' : `테스트 알림을 보냈어요 (${result})`);
+      } catch (err) {
+        toast(err.message);
+      }
+      return;
+    }
+    case 'copy-token':
+      await navigator.clipboard.writeText(localStorage.token);
+      return toast('연결 코드를 복사했어요');
+    case 'enter-token': {
+      const v = prompt('연결 코드를 붙여넣어 주세요');
+      if (!v?.trim()) return;
+      localStorage.token = v.trim();
+      try {
+        await api('/api/check');
+        toast('연결했어요');
+      } catch (err) {
+        toast(err.message);
+      }
+      return render();
+    }
+    case 'export': return exportBackup();
+    case 'import': return document.getElementById('import-input').click();
+  }
+}
+
+async function setExercise(kcal) {
+  await editDay(state.date, (day) => { day.exercise = Math.round(kcal); });
+  toast(`운동 ${fmt(kcal)} kcal를 기록했어요`);
+  render();
+}
+
+async function exportBackup() {
+  const days = await allDays();
+  for (const d of days) for (const s of SLOTS) for (const e of d.meals[s]) if (e.photo) e.photo = await blobToDataUrl(e.photo).catch(() => undefined); // an unreadable old photo must not block the backup
+  const file = new File([JSON.stringify({ version: 1, profile: state.profile, days })], `diet-backup-${today()}.json`, { type: 'application/json' });
+  if (navigator.canShare?.({ files: [file] })) {
+    await navigator.share({ files: [file] }).catch(() => {});
+  } else {
+    const a = Object.assign(document.createElement('a'), { href: URL.createObjectURL(file), download: file.name });
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+  }
+}
+
+document.addEventListener('click', (ev) => {
+  const el = ev.target.closest('[data-act]');
+  if (el && !el.disabled) onAct(el.dataset.act, el);
+});
+
+// 'toggle' does not bubble, so listen in the capture phase to remember folded coach cards.
+document.addEventListener('toggle', (ev) => {
+  const key = ev.target.dataset?.fold;
+  if (key) localStorage[`fold:${key}`] = ev.target.open ? 'open' : 'closed';
+}, true);
+
+document.addEventListener('change', (ev) => {
+  const v = ev.target.value;
+  if (ev.target.dataset.change === 'date' && v && v <= today()) {
+    state.date = v;
+    render();
+  }
+});
+
+document.addEventListener('submit', async (ev) => {
+  const form = ev.target;
+  const kind = form.dataset.form;
+  if (!kind) return;
+  if (ev.submitter?.value === 'cancel') return; // native dialog close
+  ev.preventDefault();
+  const data = Object.fromEntries(new FormData(form));
+  if (kind === 'profile') {
+    const first = !state.profile;
+    state.editing = null;
+    state.profile = { sex: data.sex, age: +data.age, height: +data.height, weight: +data.weight, goal: +data.goal };
+    await put('profile', state.profile);
+    navigator.storage?.persist?.();
+    if (first) state.tab = 'settings'; // the AI key is the last setup step
+    toast(first ? '마지막으로 AI 키를 등록해 주세요' : '저장했어요');
+    return render();
+  }
+  if (kind === 'gemini') {
+    toast('키를 확인하고 있어요…');
+    try {
+      await api('/api/gemini-key', { key: data.key });
+      state.editing = null;
+      toast('AI 키를 등록했어요');
+    } catch (err) {
+      toast(err.message);
+    }
+    return render();
+  }
+  if (kind === 'weight') {
+    const date = data.date && data.date <= today() ? data.date : today();
+    await editDay(date, (day) => { day.weight = Math.round(+data.weight * 10) / 10; });
+    toast(`${dateLabel(date)} 체중을 기록했어요`);
+    return render();
+  }
+  if (kind === 'text') {
+    $dialog.close();
+    return addEntry(form.dataset.slot, { text: data.text.trim() });
+  }
+  if (kind === 'entry') {
+    const num = (row, k) => Math.max(0, Math.round(+row.querySelector(`[name="${k}"]`).value || 0));
+    const foods = [...form.querySelectorAll('.food-row')].map((row) => ({
+      name: row.querySelector('[name="name"]').value.trim(),
+      kcal: num(row, 'kcal'), protein: num(row, 'protein'), carbs: num(row, 'carbs'), fat: num(row, 'fat'),
+    }));
+    $dialog.close();
+    await updateEntry(state.date, form.dataset.slot, form.dataset.id, (e) => {
+      e.foods = foods.filter((f) => f.name || f.kcal);
+      e.status = 'done';
+      delete e.error;
+    });
+    return render();
+  }
+});
+
+// ---------- start ----------
+applyTheme();
+for (const b of document.querySelectorAll('#tabs button')) b.insertAdjacentHTML('afterbegin', icon(b.dataset.tab, 22));
+navigator.serviceWorker?.register('/sw.js');
+state.profile = (await get('profile')) || null;
+// Refresh the "missing meal" banner when the app comes back to the foreground.
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'visible' && state.tab === 'today' && state.profile) render();
+});
+render();

@@ -1,0 +1,25 @@
+name = "diet-app"
+main = "src/worker.js"
+compatibility_date = "2026-12-01"
+
+# 한국에서 접속하면 홍콩 등 Gemini 미지원 지역에서 실행돼 "User location is not supported" 오류가 난다.
+# 구글 미국 리전 근처에서 실행되도록 고정한다.
+[placement]
+region = "gcp:us-central1"
+
+[assets]
+directory = "./public"
+binding = "ASSETS"
+
+# `npx wrangler kv namespace create KV` 를 실행하면 나오는 id 로 바꾸세요.
+[[kv_namespaces]]
+binding = "KV"
+id = "5b5d86982cb14ca1b6296d0cd68798db"
+
+# 알림 시간 (UTC 기준). 30 4 = 한국 13:30 점심 확인, 30 10 = 한국 19:30 저녁 확인.
+# 점심 시간을 바꾸면 src/worker.js 의 LUNCH_CRON 도 같이 바꾸세요.
+[triggers]
+crons = ["30 4 * * *", "30 10 * * *"]
+
+[vars]
+GEMINI_MODEL = "gemini-flash-latest"

@@ -1,0 +1,158 @@
+// One Worker: serves public/ (static assets), /api/* for the app, and the meal-reminder crons.
+const LUNCH_CRON = '30 4 * * *'; // 13:30 KST; dinner cron is '30 10 * * *' (19:30 KST), see wrangler.toml
+
+const FOOD_SCHEMA = {
+  type: 'OBJECT',
+  properties: {
+    foods: {
+      type: 'ARRAY',
+      items: {
+        type: 'OBJECT',
+        properties: {
+          name: { type: 'STRING' },
+          kcal: { type: 'INTEGER' },
+          protein: { type: 'INTEGER' },
+          carbs: { type: 'INTEGER' },
+          fat: { type: 'INTEGER' },
+        },
+        required: ['name', 'kcal', 'protein', 'carbs', 'fat'],
+      },
+    },
+    advice: { type: 'STRING' },
+    exercise: { type: 'STRING' },
+  },
+  required: ['foods', 'advice', 'exercise'],
+};
+
+const json = (data, status = 200) =>
+  new Response(JSON.stringify(data), { status, headers: { 'content-type': 'application/json; charset=utf-8' } });
+
+const b64u = (buf) =>
+  btoa(String.fromCharCode(...new Uint8Array(buf))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+
+// shortcut: Korea time hardcoded (UTC+9), change here and in the crons if you move timezones
+export const kstDate = (ms = Date.now()) => new Date(ms + 9 * 3600e3).toISOString().slice(0, 10);
+
+async function vapidKeys(env) {
+  let keys = await env.KV.get('vapid', 'json');
+  if (!keys) {
+    const pair = await crypto.subtle.generateKey({ name: 'ECDSA', namedCurve: 'P-256' }, true, ['sign', 'verify']);
+    keys = {
+      priv: await crypto.subtle.exportKey('jwk', pair.privateKey),
+      pub: b64u(await crypto.subtle.exportKey('raw', pair.publicKey)),
+    };
+    await env.KV.put('vapid', JSON.stringify(keys));
+  }
+  return keys;
+}
+
+export async function vapidAuth(endpoint, keys, sub) {
+  const enc = (o) => b64u(new TextEncoder().encode(JSON.stringify(o)));
+  const claims = { aud: new URL(endpoint).origin, exp: Math.floor(Date.now() / 1000) + 12 * 3600, sub };
+  const unsigned = `${enc({ typ: 'JWT', alg: 'ES256' })}.${enc(claims)}`;
+  const key = await crypto.subtle.importKey('jwk', keys.priv, { name: 'ECDSA', namedCurve: 'P-256' }, false, ['sign']);
+  const sig = await crypto.subtle.sign({ name: 'ECDSA', hash: 'SHA-256' }, key, new TextEncoder().encode(unsigned));
+  return `vapid t=${unsigned}.${b64u(sig)}, k=${keys.pub}`;
+}
+
+// Empty-payload push: no encryption needed; the service worker picks the text itself.
+async function sendPush(env) {
+  const sub = await env.KV.get('sub', 'json');
+  if (!sub) return 'no-subscription';
+  const res = await fetch(sub.endpoint, {
+    method: 'POST',
+    headers: { Authorization: await vapidAuth(sub.endpoint, await vapidKeys(env), sub.contact), TTL: '3600', Urgency: 'high' },
+  });
+  if (res.status === 404 || res.status === 410) await env.KV.delete('sub'); // subscription gone; app must re-enable
+  return res.status;
+}
+
+const GEMINI = 'https://generativelanguage.googleapis.com/v1beta/models';
+
+// Checks the key and that the configured model still exists, then stores the key server-side only.
+async function saveGeminiKey(env, raw) {
+  const key = String(raw || '').trim();
+  if (!key) return json({ error: '키를 입력해 주세요' }, 400);
+  const res = await fetch(`${GEMINI}/${env.GEMINI_MODEL}`, { headers: { 'x-goog-api-key': key } });
+  if (!res.ok) {
+    const detail = (await res.json().catch(() => ({}))).error?.message || '';
+    console.log('gemini key check failed', res.status, detail); // never logs the key itself
+    if (res.status === 404) return json({ error: `모델 ${env.GEMINI_MODEL}을 찾지 못했어요. wrangler.toml의 GEMINI_MODEL을 바꿔야 해요.` }, 400);
+    return json({ error: `Google이 키를 거절했어요 (${res.status}): ${detail}` }, 400);
+  }
+  await env.KV.put('gemini_key', key);
+  return json({ ok: true });
+}
+
+async function askGemini(env, { prompt, image }) {
+  const key = await env.KV.get('gemini_key');
+  if (!key) return json({ error: '설정 → AI 키에서 Gemini 키를 먼저 등록해 주세요' }, 400);
+  const parts = [{ text: prompt }];
+  if (image) parts.unshift({ inline_data: { mime_type: 'image/jpeg', data: image } });
+  const res = await fetch(`${GEMINI}/${env.GEMINI_MODEL}:generateContent`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', 'x-goog-api-key': key },
+    body: JSON.stringify({
+      contents: [{ parts }],
+      generationConfig: { responseMimeType: 'application/json', responseSchema: FOOD_SCHEMA },
+    }),
+  });
+  const data = await res.json().catch(() => ({}));
+  const text = data.candidates?.[0]?.content?.parts?.[0]?.text;
+  if (!res.ok || !text) return json({ error: data.error?.message || `Gemini 오류 (${res.status})` }, 502);
+  try {
+    return json(JSON.parse(text));
+  } catch {
+    return json({ error: 'AI 응답을 읽지 못했어요' }, 502);
+  }
+}
+
+async function handleApi(request, env) {
+  const path = new URL(request.url).pathname;
+  const token = await env.KV.get('token');
+
+  if (path === '/api/claim' && request.method === 'POST') {
+    if (token) return json({ error: 'already-claimed' }, 403);
+    const fresh = crypto.randomUUID();
+    await env.KV.put('token', fresh);
+    return json({ token: fresh });
+  }
+  if (!token || request.headers.get('x-token') !== token) return json({ error: 'unauthorized' }, 401);
+
+  const body = request.method === 'POST' ? await request.json().catch(() => ({})) : {};
+  switch (path) {
+    case '/api/check':
+      return json({ ok: true, hasKey: !!(await env.KV.get('gemini_key')) });
+    case '/api/gemini-key':
+      return saveGeminiKey(env, body.key);
+    case '/api/vapid':
+      return json({ key: (await vapidKeys(env)).pub });
+    case '/api/subscribe':
+      if (!body.subscription?.endpoint) return json({ error: 'bad subscription' }, 400);
+      // Apple requires a VAPID contact URL; the app's own origin avoids sending any personal email.
+      await env.KV.put('sub', JSON.stringify({ ...body.subscription, contact: new URL(request.url).origin }));
+      return json({ ok: true });
+    case '/api/log':
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(body.date) || !body.slot) return json({ error: 'bad log' }, 400);
+      await env.KV.put(`log:${body.date}:${body.slot}`, '1', { expirationTtl: 3 * 86400 });
+      return json({ ok: true });
+    case '/api/ai':
+      if (typeof body.prompt !== 'string') return json({ error: 'bad prompt' }, 400);
+      return askGemini(env, body);
+    case '/api/test-push':
+      return json({ result: await sendPush(env) });
+  }
+  return json({ error: 'not found' }, 404);
+}
+
+export default {
+  async fetch(request, env) {
+    if (new URL(request.url).pathname.startsWith('/api/')) return handleApi(request, env);
+    return env.ASSETS ? env.ASSETS.fetch(request) : new Response('Not found', { status: 404 });
+  },
+  async scheduled(event, env) {
+    const slot = event.cron === LUNCH_CRON ? 'lunch' : 'dinner';
+    if (await env.KV.get(`log:${kstDate()}:${slot}`)) return;
+    await sendPush(env);
+  },
+};

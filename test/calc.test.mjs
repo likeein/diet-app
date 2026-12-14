@@ -1,0 +1,130 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  dailyTarget, dayKcal, newDay, buildPrompt, dayStatus, summarize,
+  dayMacros, frequentFoods, lastMealAt, goalEta, buildWeekPrompt, proteinTarget, normalizeDay,
+} from '../public/calc.js';
+
+test('normalizeDay upgrades records saved before 야식/술 slots existed', () => {
+  const old = { date: '2026-12-10', meals: { breakfast: [], lunch: [{ foods: [{ name: 'x', kcal: 500 }] }], dinner: [], snack: [] }, exercise: 0 };
+  const d = normalizeDay(old);
+  assert.deepEqual(d.meals.latenight, []);
+  assert.deepEqual(d.meals.drink, []);
+  assert.deepEqual(d.skipped, []);
+  assert.equal(dayKcal(d), 500);
+  d.meals.drink.push({ foods: [{ name: '맥주 500cc', kcal: 185 }] });
+  assert.equal(dayKcal(d), 685);
+});
+
+test('dayMacros sums grams and tolerates foods without macros', () => {
+  const d = newDay('2026-12-14');
+  d.meals.lunch.push({ foods: [{ name: '닭가슴살', kcal: 165, protein: 31, carbs: 0, fat: 4 }, { name: '옛 기록', kcal: 100 }] });
+  assert.deepEqual(dayMacros(d), { protein: 31, carbs: 0, fat: 4 });
+  assert.equal(proteinTarget(64), 77);
+});
+
+test('frequentFoods ranks by count and keeps the latest values', () => {
+  const a = newDay('2026-12-10');
+  a.meals.breakfast.push({ foods: [{ name: '아메리카노', kcal: 10 }, { name: '바나나', kcal: 90 }] });
+  const b = newDay('2026-12-12');
+  b.meals.snack.push({ foods: [{ name: '아메리카노', kcal: 15 }, { name: '', kcal: 50 }] });
+  const list = frequentFoods([b, a]);
+  assert.deepEqual(list.map((f) => [f.name, f.kcal, f.count]), [['아메리카노', 15, 2], ['바나나', 90, 1]]);
+});
+
+test('lastMealAt finds the latest entry across days', () => {
+  const y = newDay('2026-12-13');
+  y.meals.snack.push({ time: '21:10', foods: [] });
+  const t = newDay('2026-12-14');
+  assert.equal(lastMealAt([y, t]), '2026-12-13T21:10');
+  t.meals.breakfast.push({ time: '08:05', foods: [] });
+  assert.equal(lastMealAt([y, t]), '2026-12-14T08:05');
+  assert.equal(lastMealAt([newDay('2026-12-14')]), null);
+});
+
+test('goalEta projects the date from a steady loss', () => {
+  // 0.1 kg/day loss: 64.0 on 12-01 → 62.6 on 12-15; 6.6 kg to go → 66 days later.
+  const points = [0, 7, 14].map((n) => ({ date: `2026-12-${String(1 + n).padStart(2, '0')}`, weight: 64 - n * 0.1 }));
+  assert.deepEqual(goalEta(points, 56), { date: '2027-02-19', perWeek: -0.7 });
+  assert.equal(goalEta(points.slice(0, 2), 56).reason, 'more-data');
+  assert.equal(goalEta([{ date: '2026-12-01', weight: 60 }, { date: '2026-12-05', weight: 61 }, { date: '2026-12-09', weight: 62 }], 56).reason, 'not-losing');
+  assert.equal(goalEta([{ date: '2026-12-01', weight: 55 }], 56).reason, 'reached');
+});
+
+test('buildWeekPrompt lists every day with totals', () => {
+  const d = newDay('2026-12-08');
+  d.water = 5;
+  const p = buildWeekPrompt({ profile: { sex: 'f', age: 30, height: 162, weight: 60, goal: 54 }, target: 1400, days: [d, newDay('2026-12-09')], label: '12월 8일 ~ 12월 14일' });
+  assert.match(p, /\[2026-12-08\] 총 0kcal, 단백질 0g, 운동 0kcal, 물 5잔/);
+  assert.match(p, /\[2026-12-09\]/);
+});
+
+const meal = (date, kcal, extra = {}) => {
+  const d = { ...newDay(date), ...extra };
+  d.meals.lunch.push({ foods: [{ name: 'x', kcal }] });
+  return d;
+};
+
+test('dayStatus counts exercise toward the budget and ignores empty days', () => {
+  assert.equal(dayStatus(newDay('2026-12-01'), 1500), 'none');
+  assert.equal(dayStatus(meal('2026-12-01', 1700), 1500), 'over');
+  assert.equal(dayStatus(meal('2026-12-01', 1700, { exercise: 300 }), 1500), 'ok');
+});
+
+test('summarize averages only logged days and tracks weight change', () => {
+  const days = [
+    { ...newDay('2026-12-07'), weight: 64.2 },
+    meal('2026-12-08', 1400),
+    meal('2026-12-09', 1800, { exercise: 200, weight: 63.6 }),
+  ];
+  assert.deepEqual(summarize(days, 1500), { logged: 2, kept: 1, avg: 1600, exercise: 200, weightChange: -0.6 });
+  assert.deepEqual(summarize([], 1500), { logged: 0, kept: 0, avg: 0, exercise: 0, weightChange: null });
+});
+
+test('dailyTarget: Mifflin-St Jeor × 1.2 − 500, rounded to 10', () => {
+  assert.equal(dailyTarget({ sex: 'm', age: 30, height: 175, weight: 80 }), 1600);
+});
+
+test('dailyTarget never goes below the floor', () => {
+  assert.equal(dailyTarget({ sex: 'f', age: 60, height: 150, weight: 45 }), 1200);
+  assert.equal(dailyTarget({ sex: 'm', age: 70, height: 160, weight: 50 }), 1500);
+});
+
+test('dayKcal sums every slot including snacks', () => {
+  const day = newDay('2026-12-14');
+  day.meals.lunch.push({ foods: [{ name: '김밥', kcal: 480 }, { name: '라면', kcal: 500 }] });
+  day.meals.snack.push({ foods: [{ name: '사과', kcal: 95 }] }, { foods: [] });
+  assert.equal(dayKcal(day), 1075);
+});
+
+test('buildPrompt mentions skipped meals and the new meal', () => {
+  const day = newDay('2026-12-14');
+  day.skipped.push('breakfast');
+  const p = buildPrompt({
+    profile: { sex: 'f', age: 30, height: 162, weight: 60, goal: 54 },
+    day,
+    target: 1400,
+    time: '12:40',
+    newMeal: { slot: 'lunch', text: '제육볶음 정식', hasPhoto: false },
+  });
+  assert.match(p, /아침: 안 먹음/);
+  assert.match(p, /새로 기록하는 점심:  ?"제육볶음 정식"/);
+  assert.match(p, /^exercise: /m);
+});
+
+test('buildPrompt gives the coach the last days of exercise', () => {
+  const p = buildPrompt({
+    profile: { sex: 'f', age: 30, height: 162, weight: 60, goal: 54 },
+    day: newDay('2026-12-14'),
+    target: 1400,
+    time: '18:10',
+    newMeal: null,
+    recent: [{ date: '2026-12-12', exercise: 420 }, { date: '2026-12-13', exercise: 0 }],
+  });
+  assert.match(p, /최근 운동: 12-12 420kcal, 12-13 0kcal/);
+});
+
+test('buildWeekPrompt asks for a separate exercise tip', () => {
+  const p = buildWeekPrompt({ profile: { sex: 'f', age: 30, height: 162, weight: 60, goal: 54 }, target: 1400, days: [newDay('2026-12-08')], label: 'x' });
+  assert.match(p, /^exercise: /m);
+});
