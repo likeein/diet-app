@@ -176,7 +176,15 @@ async function handleApi(request, env) {
 
 export default {
   async fetch(request, env) {
-    if (new URL(request.url).pathname.startsWith('/api/')) return handleApi(request, env);
+    if (new URL(request.url).pathname.startsWith('/api/')) {
+      try {
+        return await handleApi(request, env);
+      } catch (err) {
+        // Free plan: KV allows 1,000 writes and 100,000 reads a day, then throws "... limit exceeded for the day".
+        if (/limit exceeded/i.test(err.message)) return json({ error: err.message, quota: 'server' }, 503);
+        throw err;
+      }
+    }
     return env.ASSETS ? env.ASSETS.fetch(request) : new Response('Not found', { status: 404 });
   },
   async scheduled(event, env) {

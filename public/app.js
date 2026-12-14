@@ -115,6 +115,15 @@ async function shrinkStoredPhotos() {
 const aiBackAt = (at = Number(localStorage.aiBlockedUntil) || nextQuotaReset()) =>
   `${new Date(at).toDateString() === new Date().toDateString() ? '오늘' : '내일'} ${new Date(at).toLocaleTimeString('ko-KR', { hour: 'numeric', minute: '2-digit' })}`;
 const aiBlocked = () => Number(localStorage.aiBlockedUntil) > Date.now();
+// Cloudflare's free daily limits reset at midnight UTC (09:00 in Korea).
+const serverBlocked = () => Number(localStorage.serverBlockedUntil) > Date.now();
+const serverBackAt = () => new Date(Number(localStorage.serverBlockedUntil)).toLocaleTimeString('ko-KR', { hour: 'numeric', minute: '2-digit' });
+function blockServer() {
+  const reset = new Date();
+  reset.setUTCHours(24, 0, 0, 0);
+  localStorage.serverBlockedUntil = reset.getTime();
+  return Object.assign(new Error(`오늘 서버 무료 사용량이 다 찼어요. ${serverBackAt()}부터 다시 쓸 수 있어요. 그 전에는 칼로리를 직접 적어 저장할 수 있어요.`), { quota: 'server' });
+}
 async function api(path, body) {
   if (!localStorage.token && path !== '/api/claim') await claimToken();
   // iOS cuts a home-screen app's connections when it leaves the screen; Safari then says only "Load failed".
@@ -129,8 +138,13 @@ async function api(path, body) {
   } catch {
     throw offline();
   }
-  const data = await res.json().catch(() => null); // the server always answers JSON, so no body means the line dropped
-  if (data === null) throw offline();
+  const text = await res.text().catch(() => null);
+  let data = null;
+  try { data = JSON.parse(text); } catch {}
+  // Over the free plan's 100,000 requests a day, Cloudflare answers with its own error page (error 1027) instead of the app.
+  if (data === null && (res.status === 429 || /1027/.test(text || ''))) throw blockServer();
+  if (data === null) throw offline(); // the server always answers JSON, so no body means the line dropped
+  if (data.quota === 'server') throw blockServer();
   if (data.quota === 'day') {
     localStorage.aiBlockedUntil = nextQuotaReset();
     throw Object.assign(new Error(`오늘 AI 무료 사용량을 다 썼어요. ${aiBackAt()}부터 다시 쓸 수 있어요. 그 전에는 칼로리를 직접 적어 저장할 수 있어요.`), { quota: 'day' });
@@ -428,13 +442,11 @@ async function viewToday() {
     <section class="card tile">
       <div class="tile-head"><h2>운동</h2><b>${fmt(day.exercise || 0)} kcal</b></div>
       <p class="muted">애플 건강 앱의 오늘 활동 칼로리를 가져와요</p>
-      <div class="row">
-        <a class="btn" href="${SHORTCUT_RUN_URL}">1. 단축어 실행</a>
-        <button class="btn primary" data-act="paste-ex">2. 붙여넣기</button>
-      </div>
-      <div class="row">
-        <button class="btn ghost" data-act="edit-ex">직접 입력</button>
-        <button class="btn ghost" data-act="guide" data-guide="shortcut">단축어 만드는 방법</button>
+      <div class="row four">
+        <a class="btn" href="${SHORTCUT_RUN_URL}" aria-label="단축어 실행">실행</a>
+        <button class="btn primary" data-act="paste-ex">붙여넣기</button>
+        <button class="btn" data-act="edit-ex">직접 입력</button>
+        <button class="btn" data-act="guide" data-guide="shortcut" aria-label="단축어 만드는 방법">만드는 법</button>
       </div>
     </section>
     <section class="card tile">
@@ -733,7 +745,8 @@ async function render() {
     else b.removeAttribute('aria-current');
   }
   const view = !state.profile ? viewSetup : { today: viewToday, history: viewHistory, weight: viewWeight, settings: viewSettings }[state.tab];
-  $app.innerHTML = await view();
+  const banner = serverBlocked() ? `<div class="banner pinned">오늘 서버 무료 사용량이 다 찼어요. AI 분석과 식사 알림이 <b>${serverBackAt()}</b>까지 멈춰요. 그 전에는 칼로리를 직접 적어 저장할 수 있어요.</div>` : '';
+  $app.innerHTML = banner + await view();
 }
 
 // ---------- dialogs ----------

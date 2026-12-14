@@ -183,3 +183,14 @@ test('ai route uses only the caller\'s own key, passes Gemini JSON through and r
     globalThis.fetch = realFetch;
   }
 });
+
+test('Cloudflare KV daily limit comes back as quota "server", other errors still throw', async () => {
+  const env = { KV: fakeKV() };
+  const token = await claim(env);
+  env.KV.put = async () => { throw new Error('KV put() limit exceeded for the day.'); };
+  const res = await worker.fetch(req('/api/log', { token, body: { date: '2026-12-14', slot: 'lunch' } }), env);
+  assert.equal(res.status, 503);
+  assert.equal((await res.json()).quota, 'server');
+  env.KV.put = async () => { throw new Error('boom'); };
+  await assert.rejects(worker.fetch(req('/api/log', { token, body: { date: '2026-12-14', slot: 'lunch' } }), env), /boom/);
+});
