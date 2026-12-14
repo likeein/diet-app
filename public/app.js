@@ -151,7 +151,10 @@ async function target() {
 // The three days before `date`, so the coach sees whether you rested or trained lately.
 const recentExercise = async (date) =>
   (await Promise.all([3, 2, 1].map((n) => getDay(shiftDate(date, -n))))).map((d) => ({ date: d.date, exercise: d.exercise }));
-const saveCoach = (d, res) => { d.advice = res.advice; d.exerciseAdvice = res.exercise || ''; };
+const saveCoach = (d, res) => { d.advice = res.advice; d.exerciseAdvice = res.exercise || ''; d.adviceAt = Date.now(); };
+// Advice newer than the last time the coach card was on screen open gets a "새 조언" mark.
+const freshAdvice = (day) => (day.adviceAt || 0) > Number(localStorage.seenAdvice || 0);
+const clock = (ms) => new Date(ms).toLocaleTimeString('ko-KR', { hour: 'numeric', minute: '2-digit' });
 
 async function analyze(date, slot, id) {
   const day = await getDay(date);
@@ -183,6 +186,8 @@ async function analyze(date, slot, id) {
       delete e.error;
       saveCoach(d, res);
     });
+    const done = (await getDay(date)).meals[slot].find((e) => e.id === id);
+    if (done) toast(`${SLOT_NAMES[slot]} 분석 끝: ${done.foods.map((f) => f.name).join(', ') || '음식을 찾지 못했어요'} ${fmt(entryKcal(done))} kcal. AI 조언도 새로 왔어요`);
   } catch (err) {
     // Connection dropped: keep it 'pending' so resumePending() picks it up when the app is back on screen.
     if (err.offline) return toast('연결이 끊겨 분석을 잠시 멈췄어요. 앱으로 돌아오면 이어서 분석해요.');
@@ -205,6 +210,7 @@ async function askAdvice() {
     });
     await editDay(date, (d) => saveCoach(d, res));
     render();
+    toast('AI 조언이 새로 왔어요');
   } catch (err) {
     toast(err.message);
   }
@@ -249,10 +255,11 @@ async function addEntry(slot, fields) {
 
 // ---------- views ----------
 // Collapsible coach card; open/closed is remembered per card (`key`) across days and restarts.
-const coachCard = (key, title, food, exercise, actions) => {
+const coachCard = (key, title, food, exercise, actions, { fresh = false, at = 0 } = {}) => {
   const open = localStorage[`fold:${key}`] !== 'closed';
-  return `<details class="card advice" data-fold="${key}" ${open ? 'open' : ''}>
-    <summary><span class="label">${icon('spark', 14)}${title}</span>
+  const stamp = fresh ? '<span class="new">새 조언</span>' : at ? `<span class="stamp">${clock(at)}</span>` : '';
+  return `<details class="card advice ${fresh ? 'fresh' : ''}" data-fold="${key}" ${open ? 'open' : ''}>
+    <summary><span class="label">${icon('spark', 14)}${title}${stamp}</span>
       <span class="preview muted">${esc(food)}</span>${icon('down', 18)}</summary>
     <div class="coach-body">
       <div><span class="kind">식사</span><p>${esc(food)}</p></div>
@@ -263,6 +270,8 @@ const coachCard = (key, title, food, exercise, actions) => {
 };
 async function viewToday() {
   const day = await getDay(state.date);
+  // An open card shows the new advice this once; the next screen update drops the mark.
+  if (freshAdvice(day) && localStorage['fold:coach'] !== 'closed') setTimeout(() => { localStorage.seenAdvice = Date.now(); });
   const goal = await target();
   const budget = goal + (day.exercise || 0);
   const eaten = dayKcal(day);
@@ -355,7 +364,7 @@ async function viewToday() {
       </div>
     </div>
     ${coachCard('coach', '오늘의 AI 코치', day.advice || '식사를 기록하면 다음 끼니를 추천해 드려요', day.exerciseAdvice,
-      '<button class="btn ghost" data-act="advice">조언 다시 받기</button>')}
+      '<button class="btn ghost" data-act="advice">조언 다시 받기</button>', { fresh: freshAdvice(day), at: day.adviceAt })}
     <ul class="meals">${SLOTS.map(mealHtml).join('')}</ul>
     <section class="card tile">
       <div class="tile-head"><h2>운동</h2><b>${fmt(day.exercise || 0)} kcal</b></div>
@@ -920,6 +929,7 @@ document.addEventListener('click', (ev) => {
 document.addEventListener('toggle', (ev) => {
   const key = ev.target.dataset?.fold;
   if (key) localStorage[`fold:${key}`] = ev.target.open ? 'open' : 'closed';
+  if (key === 'coach' && ev.target.open) localStorage.seenAdvice = Date.now(); // opening it means it was read
 }, true);
 
 document.addEventListener('change', (ev) => {
