@@ -419,7 +419,7 @@ async function viewToday() {
       </div>
     </div>
     ${await periodRow(day)}
-    ${coachCard('coach', '오늘의 AI 코치', day.advice || '식사를 기록하면 다음 끼니를 추천해 드려요', day.exerciseAdvice,
+    ${day.date !== today() && !day.advice ? '' : coachCard('coach', '오늘의 AI 코치', day.advice || '식사를 기록하면 다음 끼니를 추천해 드려요', day.exerciseAdvice,
       '<button class="btn ghost" data-act="advice">조언 다시 받기</button>', { fresh: freshAdvice(day), at: day.adviceAt })}
     <ul class="meals">${SLOTS.map(mealHtml).join('')}</ul>
     <section class="card tile">
@@ -1106,9 +1106,20 @@ applyTheme();
 for (const b of document.querySelectorAll('#tabs button')) b.insertAdjacentHTML('afterbegin', icon(b.dataset.tab, 22));
 navigator.serviceWorker?.register('/sw.js');
 state.profile = (await get('profile')) || null;
+// Coach advice is for the day it was written: once a day, drop it from earlier days.
+async function dropOldAdvice() {
+  if (localStorage.adviceSweep === today()) return;
+  for (const d of await allDays()) {
+    if (d.date < today() && (d.advice || d.exerciseAdvice)) {
+      await editDay(d.date, (x) => { x.advice = ''; delete x.exerciseAdvice; delete x.adviceAt; });
+    }
+  }
+  localStorage.adviceSweep = today();
+}
 // Back on screen: refresh the "missing meal" banner and finish analyses the phone cut off.
 document.addEventListener('visibilitychange', () => {
   if (document.visibilityState !== 'visible' || !state.profile) return;
+  dropOldAdvice().catch(() => {}); // the app may have stayed open past midnight
   if (state.tab === 'today') render();
   resumePending();
 });
@@ -1118,4 +1129,5 @@ if (state.profile) {
   // Housekeeping after the first screen is up; the deleted days are months old, so nothing on screen races them.
   pruneOldDays(localStorage.keepMonths).then((n) => n && render()).catch(() => {});
   shrinkStoredPhotos().catch(() => {});
+  dropOldAdvice().catch(() => {});
 }
