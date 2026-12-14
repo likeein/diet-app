@@ -154,15 +154,16 @@ const logSlot = (date, slot) => api('/api/log', { date, slot }).catch(() => {});
 const RANGES = [['day', '일별'], ['week', '주간'], ['month', '월간']];
 const defaultRange = () => localStorage.defaultRange || 'day';
 const KEEP_OPTIONS = [['', '끄기'], ['3', '3개월'], ['6', '6개월'], ['12', '1년']];
+const CLEAR_OPTIONS = [['1', '1개월'], ['3', '3개월'], ['6', '6개월'], ['12', '1년']];
 
-// Clears meals, photos and advice from the days `pick(date)` selects; weight and period marks stay.
+// Clears meals, photos, advice and period marks from the days `pick(date)` selects; weight stays.
 // Returns how many days it changed; dryRun only counts.
 async function clearDays(pick, dryRun = false) {
   let changed = 0;
   for (const d of await allDays()) {
     if (!pick(d.date)) continue;
     const out = pruneDay(d, '9999-12-31');
-    if (out && !SLOTS.some((s) => d.meals[s].length) && !d.advice) continue; // nothing to remove
+    if (out && !SLOTS.some((s) => d.meals[s].length) && !d.advice && !d.period) continue; // nothing to remove
     changed++;
     if (!dryRun) await (out ? saveDay(out) : delKey(`day:${d.date}`));
   }
@@ -706,19 +707,14 @@ async function viewSettings() {
       </div>
     </section>
     <section class="block"><h2>오래된 기록 정리</h2>
-      <p class="muted">고른 기간보다 오래된 식사 기록, 사진, AI 조언을 앱을 열 때마다 자동으로 지워요. 체중과 생리 기록은 그래프와 목표 계산에 쓰여서 남겨요. 지운 기록은 되돌릴 수 없어요.</p>
+      <p class="muted">고른 기간보다 오래된 식사 기록, 사진, AI 조언, 생리 기록을 앱을 열 때마다 자동으로 지워요. 체중 기록은 그래프와 목표 계산에 쓰여서 남겨요. 지운 기록은 되돌릴 수 없어요.</p>
       <div class="seg">${KEEP_OPTIONS.map(([k, label]) =>
         `<button data-act="keep-months" data-months="${k}" aria-pressed="${(localStorage.keepMonths || '') === k}">${label}</button>`).join('')}</div>
       ${usage ? `<p class="muted">지금 이 앱이 휴대폰에서 쓰는 용량: 약 ${usage}</p>` : ''}
-      <h3>기간 골라 지우기</h3>
-      <p class="muted">고른 기간의 식사 기록, 사진, AI 조언을 바로 지워요. 체중과 생리 기록은 남아요.</p>
-      <form class="stack" data-form="clear-range">
-        <div class="date-pair">
-          <label>시작일<input name="from" type="date" required max="${today()}"></label>
-          <label>끝일<input name="to" type="date" required max="${today()}"></label>
-        </div>
-        <button class="btn">이 기간 기록 지우기</button>
-      </form>
+      <h3>지금 바로 지우기</h3>
+      <p class="muted">고른 기간보다 오래된 식사 기록, 사진, AI 조언, 생리 기록을 한 번만 지워요. 체중 기록은 남아요.</p>
+      <div class="row">${CLEAR_OPTIONS.map(([k, label]) =>
+        `<button class="btn" data-act="clear-older" data-months="${k}">${label} 전</button>`).join('')}</div>
     </section>`;
 }
 
@@ -864,11 +860,21 @@ async function onAct(act, el) {
       localStorage.theme = el.dataset.theme;
       applyTheme();
       return render();
+    case 'clear-older': { // one-off, unlike keep-months which repeats on every launch
+      const months = el.dataset.months;
+      const label = CLEAR_OPTIONS.find(([k]) => k === months)[1];
+      const count = await pruneOldDays(months, true);
+      if (!count) return toast(`${label}보다 오래된 기록이 없어요`);
+      if (!confirm(`${label}보다 오래된 ${count}일치 식사 기록, 사진, AI 조언, 생리 기록을 지울까요? 되돌릴 수 없어요. 필요하면 먼저 백업을 내보내 주세요.`)) return;
+      await pruneOldDays(months);
+      toast(`${count}일치 기록을 지웠어요`);
+      return render();
+    }
     case 'keep-months': {
       const months = el.dataset.months;
       const label = KEEP_OPTIONS.find(([k]) => k === months)[1];
       const count = await pruneOldDays(months, true);
-      if (count && !confirm(`${label}보다 오래된 ${count}일치 식사 기록과 사진이 지금 바로 지워져요. 되돌릴 수 없어요. 필요하면 먼저 백업을 내보내 주세요. 계속할까요?`)) return;
+      if (count && !confirm(`${label}보다 오래된 ${count}일치 식사 기록, 사진, AI 조언, 생리 기록이 지금 바로 지워져요. 되돌릴 수 없어요. 필요하면 먼저 백업을 내보내 주세요. 계속할까요?`)) return;
       localStorage.keepMonths = months;
       await pruneOldDays(months);
       toast(months ? `${label}보다 오래된 기록을 자동으로 정리할게요${count ? ` (${count}일치 정리함)` : ''}` : '자동 정리를 껐어요');
@@ -1073,17 +1079,6 @@ document.addEventListener('submit', async (ev) => {
     const date = data.date && data.date <= today() ? data.date : today();
     await editDay(date, (day) => { day.weight = Math.round(+data.weight * 10) / 10; });
     toast(`${dateLabel(date)} 체중을 기록했어요`);
-    return render();
-  }
-  if (kind === 'clear-range') {
-    const [from, to] = [data.from, data.to].sort(); // picked backwards still means the same span
-    const inRange = (date) => date >= from && date <= to;
-    const count = await clearDays(inRange, true);
-    const span = `${dateLabel(from)} ~ ${dateLabel(to)}`;
-    if (!count) return toast(`${span}에는 지울 기록이 없어요`);
-    if (!confirm(`${span}의 ${count}일치 식사 기록과 사진, AI 조언을 지울까요? 되돌릴 수 없어요. 필요하면 먼저 백업을 내보내 주세요.`)) return;
-    await clearDays(inRange);
-    toast(`${count}일치 기록을 지웠어요`);
     return render();
   }
   if (kind === 'text') {

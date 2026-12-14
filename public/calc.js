@@ -195,10 +195,10 @@ export function monthsAgo(date, n) {
   return new Date(Date.UTC(y, m - 1 - n, Math.min(d, last))).toISOString().slice(0, 10);
 }
 
-// Auto-delete of old records: a day before `cutoff` keeps only its weight and period mark
-// (the weight graph and targets need them); null means nothing is left worth keeping.
+// Deleting old records: a day before `cutoff` keeps only its weight (the weight graph and targets
+// need it); null means nothing is left worth keeping.
 export function pruneDay(day, cutoff) {
   if (day.date >= cutoff) return day;
-  if (!day.weight && !day.period) return null;
-  return { ...newDay(day.date), weight: day.weight ?? null, ...(day.period ? { period: day.period } : {}) };
+  if (!day.weight) return null;
+  return { ...newDay(day.date), weight: day.weight };
 }
