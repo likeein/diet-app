@@ -187,3 +187,18 @@ export function nextQuotaReset(now = Date.now()) {
   const p = Object.fromEntries(fmt.formatToParts(now).map((x) => [x.type, Number(x.value)]));
   return now - (now % 1000) - ((p.hour * 60 + p.minute) * 60 + p.second) * 1000 + 86400e3;
 }
+
+// 'YYYY-MM-DD' n months before `date`; a day the shorter month lacks becomes its last day.
+export function monthsAgo(date, n) {
+  const [y, m, d] = date.split('-').map(Number);
+  const last = new Date(Date.UTC(y, m - 1 - n + 1, 0)).getUTCDate();
+  return new Date(Date.UTC(y, m - 1 - n, Math.min(d, last))).toISOString().slice(0, 10);
+}
+
+// Auto-delete of old records: a day before `cutoff` keeps only its weight and period mark
+// (the weight graph and targets need them); null means nothing is left worth keeping.
+export function pruneDay(day, cutoff) {
+  if (day.date >= cutoff) return day;
+  if (!day.weight && !day.period) return null;
+  return { ...newDay(day.date), weight: day.weight ?? null, ...(day.period ? { period: day.period } : {}) };
+}

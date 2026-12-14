@@ -1,7 +1,7 @@
 import {
   SLOTS, SLOT_NAMES, WATER_GOAL, newDay, normalizeDay, dailyTarget, dayKcal, entryKcal, buildPrompt, buildWeekPrompt,
   dayStatus, summarize, dayMacros, proteinTarget, frequentFoods, lastMealAt, goalEta,
-  nextQuotaReset, periodDay,
+  nextQuotaReset, periodDay, pruneDay, monthsAgo,
 } from './calc.js';
 import { guideHtml, SHORTCUT_RUN_URL, AISTUDIO_KEY_URL } from './guides.js';
 import { icon, THEMES, currentTheme, applyTheme } from './ui.js';
@@ -25,6 +25,7 @@ const put = (k, v) => tx('readwrite', (s) => s.put(v, k));
 const allDays = async () => (await tx('readonly', (s) => s.getAll(IDBKeyRange.bound('day:', 'day:￿')))).map(normalizeDay);
 const getDay = async (date) => normalizeDay((await get(`day:${date}`)) || newDay(date));
 const saveDay = (day) => put(`day:${day.date}`, day);
+const delKey = (k) => tx('readwrite', (s) => s.delete(k));
 // Every read-modify-write of a day goes through this queue: several photos analysed at once
 // would otherwise each save their own copy of the day and erase the others' results.
 let dayQueue = Promise.resolve();
@@ -75,22 +76,37 @@ function toast(msg) {
   toastTimer = setTimeout(() => t.classList.remove('show'), Math.max(3500, msg.length * 90)); // long errors stay readable
 }
 
-async function shrinkPhoto(file) {
-  const url = URL.createObjectURL(file);
+// file: a picked File/Blob or a stored data-URL string. 1024px for the AI; 480px once analysed (KEEP_PX).
+const KEEP_PX = 480;
+async function shrinkPhoto(file, max = 1024, quality = 0.8) {
+  const url = typeof file === 'string' ? file : URL.createObjectURL(file);
   try {
     const img = new Image();
     img.src = url;
     await img.decode();
-    const scale = Math.min(1, 1024 / Math.max(img.naturalWidth, img.naturalHeight));
+    const scale = Math.min(1, max / Math.max(img.naturalWidth, img.naturalHeight));
     const c = document.createElement('canvas');
     c.width = Math.round(img.naturalWidth * scale);
     c.height = Math.round(img.naturalHeight * scale);
     c.getContext('2d').drawImage(img, 0, 0, c.width, c.height);
     // A data-URL string, not a Blob: iOS home-screen apps lose Blobs stored in IndexedDB
     // ("NotFoundError: The object can not be found here") while strings always read back.
-    return c.toDataURL('image/jpeg', 0.8);
+    return c.toDataURL('image/jpeg', quality);
   } finally {
-    URL.revokeObjectURL(url);
+    if (url !== file) URL.revokeObjectURL(url);
+  }
+}
+const keepSize = (photo) => shrinkPhoto(photo, KEEP_PX, 0.7).catch(() => null); // null: keep the original
+
+// Photos analysed before shrinking existed: make them small once, in the background.
+async function shrinkStoredPhotos() {
+  for (const d of await allDays()) for (const s of SLOTS) for (const e of d.meals[s]) {
+    if (!e.photo || e.small || e.status !== 'done') continue;
+    const small = await keepSize(e.photo);
+    if (small) await editDay(d.date, (day) => {
+      const x = day.meals[s].find((y) => y.id === e.id);
+      if (x) Object.assign(x, { photo: small, small: true });
+    });
   }
 }
 
@@ -137,6 +153,21 @@ const logSlot = (date, slot) => api('/api/log', { date, slot }).catch(() => {});
 // ---------- state ----------
 const RANGES = [['day', '일별'], ['week', '주간'], ['month', '월간']];
 const defaultRange = () => localStorage.defaultRange || 'day';
+const KEEP_OPTIONS = [['', '끄기'], ['3', '3개월'], ['6', '6개월'], ['12', '1년']];
+
+// Auto-delete (설정 → 오래된 기록 정리). Returns how many days it changed; dryRun only counts.
+async function pruneOldDays(months, dryRun = false) {
+  if (!months) return 0;
+  const cutoff = monthsAgo(today(), Number(months));
+  let changed = 0;
+  for (const d of await allDays()) {
+    const out = pruneDay(d, cutoff);
+    if (out === d || (out && !SLOTS.some((s) => d.meals[s].length) && !d.advice)) continue; // nothing to remove
+    changed++;
+    if (!dryRun) await (out ? saveDay(out) : delKey(`day:${d.date}`));
+  }
+  return changed;
+}
 const state = { tab: 'today', date: today(), profile: null, range: defaultRange(), anchor: today(), editing: null };
 
 // Period start/end marks ({ date: 'start' | 'end' }) as stored on the day records.
@@ -188,7 +219,9 @@ async function analyze(date, slot, id) {
       }
     }
     const res = await api('/api/ai', { prompt, image });
+    const small = entry.photo && !entry.small ? await keepSize(entry.photo) : null; // the AI is done with the big one
     await updateEntry(date, slot, id, (e, d) => {
+      if (small) Object.assign(e, { photo: small, small: true });
       const n = (v) => Math.max(0, Math.round(Number(v) || 0));
       e.foods = res.foods.map((f) => ({ name: String(f.name), kcal: n(f.kcal), protein: n(f.protein), carbs: n(f.carbs), fat: n(f.fat) }));
       e.status = 'done';
@@ -592,6 +625,8 @@ async function viewSettings() {
   const pushOk = 'PushManager' in window && 'Notification' in window;
   const perm = pushOk ? Notification.permission : 'unsupported';
   const status = await api('/api/check').catch((err) => ({ error: err.message }));
+  const bytes = (await navigator.storage?.estimate?.().catch(() => null))?.usage;
+  const usage = bytes ? (bytes < 1e6 ? `${Math.max(1, Math.round(bytes / 1e3))}KB` : `${(bytes / 1e6).toFixed(1)}MB`) : '';
   const p = state.profile;
   const keyForm = state.editing === 'key' || !status.hasKey;
   return `<h1>설정</h1>
@@ -666,6 +701,12 @@ async function viewSettings() {
         <button class="btn" data-act="export">내보내기</button>
         <button class="btn" data-act="import">가져오기</button>
       </div>
+    </section>
+    <section class="block"><h2>오래된 기록 정리</h2>
+      <p class="muted">고른 기간보다 오래된 식사 기록, 사진, AI 조언을 앱을 열 때마다 자동으로 지워요. 체중과 생리 기록은 그래프와 목표 계산에 쓰여서 남겨요. 지운 기록은 되돌릴 수 없어요.</p>
+      <div class="seg">${KEEP_OPTIONS.map(([k, label]) =>
+        `<button data-act="keep-months" data-months="${k}" aria-pressed="${(localStorage.keepMonths || '') === k}">${label}</button>`).join('')}</div>
+      ${usage ? `<p class="muted">지금 이 앱이 휴대폰에서 쓰는 용량: 약 ${usage}</p>` : ''}
     </section>`;
 }
 
@@ -811,6 +852,16 @@ async function onAct(act, el) {
       localStorage.theme = el.dataset.theme;
       applyTheme();
       return render();
+    case 'keep-months': {
+      const months = el.dataset.months;
+      const label = KEEP_OPTIONS.find(([k]) => k === months)[1];
+      const count = await pruneOldDays(months, true);
+      if (count && !confirm(`${label}보다 오래된 ${count}일치 식사 기록과 사진이 지금 바로 지워져요. 되돌릴 수 없어요. 필요하면 먼저 백업을 내보내 주세요. 계속할까요?`)) return;
+      localStorage.keepMonths = months;
+      await pruneOldDays(months);
+      toast(months ? `${label}보다 오래된 기록을 자동으로 정리할게요${count ? ` (${count}일치 정리함)` : ''}` : '자동 정리를 껐어요');
+      return render();
+    }
     case 'default-range':
       localStorage.defaultRange = el.dataset.range;
       toast(`기록 화면을 ${RANGES.find(([k]) => k === el.dataset.range)[1]}로 먼저 보여 드릴게요`);
@@ -1044,4 +1095,9 @@ document.addEventListener('visibilitychange', () => {
   resumePending();
 });
 render();
-if (state.profile) resumePending();
+if (state.profile) {
+  resumePending();
+  // Housekeeping after the first screen is up; the deleted days are months old, so nothing on screen races them.
+  pruneOldDays(localStorage.keepMonths).then((n) => n && render()).catch(() => {});
+  shrinkStoredPhotos().catch(() => {});
+}

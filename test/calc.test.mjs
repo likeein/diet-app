@@ -2,8 +2,24 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   dailyTarget, dayKcal, newDay, buildPrompt, dayStatus, summarize,
-  dayMacros, frequentFoods, lastMealAt, goalEta, buildWeekPrompt, proteinTarget, normalizeDay, nextQuotaReset, periodDay,
+  dayMacros, frequentFoods, lastMealAt, goalEta, buildWeekPrompt, proteinTarget, normalizeDay, nextQuotaReset, periodDay, pruneDay, monthsAgo,
 } from '../public/calc.js';
+
+test('old days lose meals and photos but keep weight and period marks', () => {
+  assert.equal(monthsAgo('2026-12-14', 3), '2026-09-14');
+  assert.equal(monthsAgo('2026-05-31', 3), '2026-02-28'); // no Feb 31: clamp to month end
+  const meal = { id: 'a', foods: [{ name: '밥', kcal: 300 }], photo: 'data:...', status: 'done' };
+  const old = { ...newDay('2026-08-01'), weight: 61, period: 'start', advice: 'x' };
+  old.meals.lunch.push(meal);
+  const kept = pruneDay(old, '2026-09-14');
+  assert.deepEqual(kept, { ...newDay('2026-08-01'), weight: 61, period: 'start' });
+  const empty = { ...newDay('2026-08-02') };
+  empty.meals.lunch.push(meal);
+  assert.equal(pruneDay(empty, '2026-09-14'), null);
+  const recent = { ...newDay('2026-09-14') };
+  recent.meals.lunch.push(meal);
+  assert.equal(pruneDay(recent, '2026-09-14'), recent); // on or after the cutoff: untouched
+});
 
 test('period days count from the start mark, include the end day, and stop after 10 days if never ended', () => {
   const flags = { '2026-12-01': 'start', '2026-12-05': 'end', '2026-12-20': 'start' };
