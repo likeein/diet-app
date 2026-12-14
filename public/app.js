@@ -327,7 +327,9 @@ async function periodRow(day) {
 async function viewToday() {
   const day = await getDay(state.date);
   // An open card shows the new advice this once; the next screen update drops the mark.
-  if (freshAdvice(day) && localStorage['fold:coach'] !== 'closed') setTimeout(() => { localStorage.seenAdvice = Date.now(); });
+  // Decided once, up front: the awaits below give the mark-as-seen timer time to run before the card is drawn.
+  const fresh = freshAdvice(day);
+  if (fresh && localStorage['fold:coach'] !== 'closed') setTimeout(() => { localStorage.seenAdvice = Date.now(); });
   const goal = await target();
   const budget = goal + (day.exercise || 0);
   const eaten = dayKcal(day);
@@ -421,7 +423,7 @@ async function viewToday() {
     </div>
     ${await periodRow(day)}
     ${day.date !== today() && !day.advice ? '' : coachCard('coach', '오늘의 AI 코치', day.advice || '식사를 기록하면 다음 끼니를 추천해 드려요', day.exerciseAdvice,
-      '<button class="btn ghost" data-act="advice">조언 다시 받기</button>', { fresh: freshAdvice(day), at: day.adviceAt })}
+      '<button class="btn ghost" data-act="advice">조언 다시 받기</button>', { fresh, at: day.adviceAt })}
     <ul class="meals">${SLOTS.map(mealHtml).join('')}</ul>
     <section class="card tile">
       <div class="tile-head"><h2>운동</h2><b>${fmt(day.exercise || 0)} kcal</b></div>
