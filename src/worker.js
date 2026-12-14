@@ -119,6 +119,13 @@ async function askGemini(env, key, { prompt, image }) {
     }),
   });
   const data = await res.json().catch(() => ({}));
+  if (res.status === 429) {
+    // Free-tier limits: per minute (wait seconds) or per day (wait until midnight Pacific). The app shows which.
+    const details = data.error?.details || [];
+    const perDay = details.some((d) => d.violations?.some((v) => /PerDay/i.test(v.quotaId || '')));
+    const wait = Math.ceil(parseFloat(details.find((d) => d.retryDelay)?.retryDelay) || 60);
+    return json({ error: data.error?.message || 'quota', quota: perDay ? 'day' : 'minute', retryAfter: wait }, 429);
+  }
   const text = data.candidates?.[0]?.content?.parts?.[0]?.text;
   if (!res.ok || !text) return json({ error: data.error?.message || `Gemini 오류 (${res.status})` }, 502);
   try {

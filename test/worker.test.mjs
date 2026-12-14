@@ -135,6 +135,30 @@ test('gemini key: rejected when invalid or model missing, stored per person when
   }
 });
 
+test('quota errors say which limit was hit and how long to wait', async () => {
+  const env = { KV: fakeKV(), GEMINI_MODEL: 'm' };
+  const token = await claim(env);
+  env.KV.m.set(`user:${token}`, JSON.stringify({ key: 'k' }));
+  const quota = (quotaId, retryDelay) => Response.json({ error: { code: 429, message: 'You exceeded your current quota', details: [
+    { '@type': 'type.googleapis.com/google.rpc.QuotaFailure', violations: [{ quotaId }] },
+    { '@type': 'type.googleapis.com/google.rpc.RetryInfo', retryDelay },
+  ] } }, { status: 429 });
+  const ask = async () => { const r = await worker.fetch(req('/api/ai', { token, body: { prompt: 'p' } }), env); return [r.status, await r.json()]; };
+  const realFetch = globalThis.fetch;
+  try {
+    globalThis.fetch = async () => quota('GenerateRequestsPerDayPerProjectPerModel-FreeTier', '39s');
+    const [status, day] = await ask();
+    assert.equal(status, 429);
+    assert.equal(day.quota, 'day');
+    globalThis.fetch = async () => quota('GenerateRequestsPerMinutePerProjectPerModel-FreeTier', '12.4s');
+    const [, minute] = await ask();
+    assert.equal(minute.quota, 'minute');
+    assert.equal(minute.retryAfter, 13);
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+});
+
 test('ai route uses only the caller\'s own key, passes Gemini JSON through and reports errors', async () => {
   const env = { KV: fakeKV(), GEMINI_MODEL: 'm' };
   const token = await claim(env);
@@ -151,10 +175,10 @@ test('ai route uses only the caller\'s own key, passes Gemini JSON through and r
     assert.deepEqual(await ok.json(), answer);
     assert.equal(seenKey, 'k-own');
 
-    globalThis.fetch = async () => Response.json({ error: { message: 'quota' } }, { status: 429 });
+    globalThis.fetch = async () => Response.json({ error: { message: 'backend error' } }, { status: 500 });
     const bad = await worker.fetch(req('/api/ai', { token, body: { prompt: 'p' } }), env);
     assert.equal(bad.status, 502);
-    assert.equal((await bad.json()).error, 'quota');
+    assert.equal((await bad.json()).error, 'backend error');
   } finally {
     globalThis.fetch = realFetch;
   }

@@ -2,8 +2,14 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   dailyTarget, dayKcal, newDay, buildPrompt, dayStatus, summarize,
-  dayMacros, frequentFoods, lastMealAt, goalEta, buildWeekPrompt, proteinTarget, normalizeDay,
+  dayMacros, frequentFoods, lastMealAt, goalEta, buildWeekPrompt, proteinTarget, normalizeDay, nextQuotaReset,
 } from '../public/calc.js';
+
+test('Gemini daily quota resets at midnight Pacific: 17:00 KST in winter, 16:00 KST in summer', () => {
+  assert.equal(new Date(nextQuotaReset(Date.parse('2026-12-14T06:00:00Z'))).toISOString(), '2026-12-14T08:00:00.000Z');
+  assert.equal(new Date(nextQuotaReset(Date.parse('2026-12-14T09:30:00Z'))).toISOString(), '2026-12-15T08:00:00.000Z');
+  assert.equal(new Date(nextQuotaReset(Date.parse('2026-07-01T06:00:00Z'))).toISOString(), '2026-07-01T07:00:00.000Z');
+});
 
 test('normalizeDay upgrades records saved before 야식/술 slots existed', () => {
   const old = { date: '2026-12-10', meals: { breakfast: [], lunch: [{ foods: [{ name: 'x', kcal: 500 }] }], dinner: [], snack: [] }, exercise: 0 };

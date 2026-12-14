@@ -1,6 +1,7 @@
 import {
   SLOTS, SLOT_NAMES, WATER_GOAL, newDay, normalizeDay, dailyTarget, dayKcal, entryKcal, buildPrompt, buildWeekPrompt,
   dayStatus, summarize, dayMacros, proteinTarget, frequentFoods, lastMealAt, goalEta,
+  nextQuotaReset,
 } from './calc.js';
 import { guideHtml, SHORTCUT_RUN_URL, AISTUDIO_KEY_URL } from './guides.js';
 import { icon, THEMES, currentTheme, applyTheme } from './ui.js';
@@ -94,14 +95,34 @@ async function shrinkPhoto(file) {
 }
 
 // ---------- server ----------
+// "오늘 오후 5:00" / "내일 오후 5:00": when the daily Gemini quota comes back, in the phone's own time.
+const aiBackAt = (at = Number(localStorage.aiBlockedUntil) || nextQuotaReset()) =>
+  `${new Date(at).toDateString() === new Date().toDateString() ? '오늘' : '내일'} ${new Date(at).toLocaleTimeString('ko-KR', { hour: 'numeric', minute: '2-digit' })}`;
+const aiBlocked = () => Number(localStorage.aiBlockedUntil) > Date.now();
 async function api(path, body) {
   if (!localStorage.token && path !== '/api/claim') await claimToken();
-  const res = await fetch(path, {
-    method: body ? 'POST' : 'GET',
-    headers: { 'content-type': 'application/json', 'x-token': localStorage.token || '' },
-    body: body && JSON.stringify(body),
-  });
-  const data = await res.json().catch(() => ({}));
+  // iOS cuts a home-screen app's connections when it leaves the screen; Safari then says only "Load failed".
+  const offline = () => Object.assign(new Error('연결이 끊겨 서버 답을 받지 못했어요. 앱을 화면에 켜 둔 채로 다시 시도해 주세요.'), { offline: true });
+  let res;
+  try {
+    res = await fetch(path, {
+      method: body ? 'POST' : 'GET',
+      headers: { 'content-type': 'application/json', 'x-token': localStorage.token || '' },
+      body: body && JSON.stringify(body),
+    });
+  } catch {
+    throw offline();
+  }
+  const data = await res.json().catch(() => null); // the server always answers JSON, so no body means the line dropped
+  if (data === null) throw offline();
+  if (data.quota === 'day') {
+    localStorage.aiBlockedUntil = nextQuotaReset();
+    throw Object.assign(new Error(`오늘 AI 무료 사용량을 다 썼어요. ${aiBackAt()}부터 다시 쓸 수 있어요. 그 전에는 칼로리를 직접 적어 저장할 수 있어요.`), { quota: 'day' });
+  }
+  if (data.quota === 'minute') {
+    throw Object.assign(new Error(`AI를 짧은 시간에 많이 써서 잠깐 막혔어요. ${data.retryAfter}초 뒤에 다시 쓸 수 있어요.`), { quota: 'minute', retryAfter: data.retryAfter });
+  }
+  if (res.ok && path === '/api/ai') delete localStorage.aiBlockedUntil;
   if (res.status === 401) throw new Error('연결 코드가 맞지 않아요. 설정 → 연결 코드에서 다시 입력해 주세요.');
   if (!res.ok) throw new Error(data.error || `서버 오류 (${res.status})`);
   return data;
@@ -163,6 +184,12 @@ async function analyze(date, slot, id) {
       saveCoach(d, res);
     });
   } catch (err) {
+    // Connection dropped: keep it 'pending' so resumePending() picks it up when the app is back on screen.
+    if (err.offline) return toast('연결이 끊겨 분석을 잠시 멈췄어요. 앱으로 돌아오면 이어서 분석해요.');
+    if (err.quota === 'minute') { // short wait: stay 'pending' and pick it up again by itself
+      setTimeout(resumePending, (err.retryAfter + 1) * 1000);
+      return toast(`AI를 짧은 시간에 많이 써서 ${err.retryAfter}초 뒤에 이어서 분석해요.`);
+    }
     await updateEntry(date, slot, id, (e) => { e.status = 'error'; e.error = err.message; });
     toast(err.message);
   }
@@ -194,6 +221,19 @@ async function updateEntry(date, slot, id, fn) {
 // One analysis at a time: each sees the foods the previous ones found, and a batch of
 // photos stays under Gemini's free per-minute limit. analyze() never throws, so the chain holds.
 let aiQueue = Promise.resolve();
+const queued = new Set(); // entry ids waiting or in flight, so resuming never analyses one twice
+function queueAnalysis(date, slot, id) {
+  if (queued.has(id)) return;
+  queued.add(id);
+  aiQueue = aiQueue.then(() => analyze(date, slot, id)).finally(() => queued.delete(id));
+}
+// Entries left 'pending' because the app was closed or lost its connection mid-analysis.
+async function resumePending() {
+  for (const date of new Set([shiftDate(today(), -1), today(), state.date])) {
+    const day = await getDay(date);
+    for (const slot of SLOTS) for (const e of day.meals[slot]) if (e.status === 'pending') queueAnalysis(date, slot, e.id);
+  }
+}
 
 async function addEntry(slot, fields) {
   const date = state.date;
@@ -204,7 +244,7 @@ async function addEntry(slot, fields) {
   });
   render();
   logSlot(date, slot);
-  if (entry.status === 'pending') aiQueue = aiQueue.then(() => analyze(date, slot, entry.id)); // quick-add entries arrive already 'done'
+  if (entry.status === 'pending') queueAnalysis(date, slot, entry.id); // quick-add entries arrive already 'done'
 }
 
 // ---------- views ----------
@@ -252,7 +292,7 @@ async function viewToday() {
 
   const entryHtml = (slot, e) => {
     const names = e.status === 'pending' ? 'AI가 분석하고 있어요…' : e.foods.map((f) => f.name).join(', ') || e.text || '음식을 찾지 못했어요';
-    const kcal = e.status === 'error' ? '분석 실패 · 눌러서 다시 시도하거나 삭제' : e.status === 'pending' ? '' : `${fmt(entryKcal(e))} kcal`;
+    const kcal = e.status === 'error' ? '분석 실패 · 눌러서 다시 시도하거나 삭제' : e.status === 'pending' ? '보통 10~20초 걸려요. 앱을 켜 둔 채로 기다려 주세요' : `${fmt(entryKcal(e))} kcal`;
     return `<button class="entry ${e.status}" data-act="open" data-slot="${slot}" data-id="${e.id}">
       ${e.photo ? `<img src="${photoUrl(e)}" alt="">` : `<span class="thumb">${icon('pencil', 20)}</span>`}
       <span class="what"><span class="names">${esc(names)}</span><span class="kcal">${esc(kcal)}</span></span>
@@ -285,6 +325,7 @@ async function viewToday() {
       <button class="btn ghost icon" data-act="next" aria-label="다음날" ${isToday ? 'disabled' : ''}>${icon('right', 20)}</button>
     </header>
     ${missing.length ? `<div class="banner">${missing.join(', ')} 기록이 아직 없어요. 사진이나 글로 남겨 주세요</div>` : ''}
+    ${aiBlocked() ? `<div class="banner">오늘 AI 무료 사용량을 다 썼어요. <b>${aiBackAt()}</b>부터 다시 쓸 수 있어요. 그 전에는 기록을 눌러 칼로리를 직접 적을 수 있어요.</div>` : ''}
     <section class="plate ${left < 0 ? 'over' : ''}" aria-label="남은 칼로리 ${fmt(left)}">
       <svg viewBox="0 0 248 248" aria-hidden="true">
         <circle class="dish" cx="124" cy="124" r="120"/>
@@ -801,7 +842,7 @@ async function onAct(act, el) {
       $dialog.close();
       if (act === 'reanalyze') {
         await updateEntry(state.date, s, id, (x) => { x.status = 'pending'; });
-        return analyze(state.date, s, id);
+        return queueAnalysis(state.date, s, id);
       }
       if (!confirm('이 기록을 삭제할까요?')) return;
       await editDay(state.date, (day) => { day.meals[s] = day.meals[s].filter((x) => x.id !== id); });
@@ -948,8 +989,11 @@ applyTheme();
 for (const b of document.querySelectorAll('#tabs button')) b.insertAdjacentHTML('afterbegin', icon(b.dataset.tab, 22));
 navigator.serviceWorker?.register('/sw.js');
 state.profile = (await get('profile')) || null;
-// Refresh the "missing meal" banner when the app comes back to the foreground.
+// Back on screen: refresh the "missing meal" banner and finish analyses the phone cut off.
 document.addEventListener('visibilitychange', () => {
-  if (document.visibilityState === 'visible' && state.tab === 'today' && state.profile) render();
+  if (document.visibilityState !== 'visible' || !state.profile) return;
+  if (state.tab === 'today') render();
+  resumePending();
 });
 render();
+if (state.profile) resumePending();

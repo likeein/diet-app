@@ -159,3 +159,11 @@ export function buildWeekPrompt({ profile, target, days, label }) {
     'exercise: 이번 주 운동 칼로리 패턴(몇 번, 어느 요일, 얼마나)을 한 문장으로 짚고, 다음 주 운동 계획을 무리하지 않는 선에서 1~2문장으로 제안해. 운동 칼로리는 애플 건강 앱의 활동 에너지야.',
   ].join('\n');
 }
+
+// Gemini's free daily quota resets at midnight US Pacific time (17:00 KST in winter, 16:00 in summer).
+// shortcut: off by an hour on the two daylight-saving switch days; fine for a "try again at" hint
+export function nextQuotaReset(now = Date.now()) {
+  const fmt = new Intl.DateTimeFormat('en-US', { timeZone: 'America/Los_Angeles', hourCycle: 'h23', hour: 'numeric', minute: 'numeric', second: 'numeric' });
+  const p = Object.fromEntries(fmt.formatToParts(now).map((x) => [x.type, Number(x.value)]));
+  return now - (now % 1000) - ((p.hour * 60 + p.minute) * 60 + p.second) * 1000 + 86400e3;
+}
