@@ -374,23 +374,24 @@ function weekChart(list, byDate, goal) {
   const max = Math.max(goal * 1.4, ...kcals);
   const y = (v) => 150 - (v / max) * 130;
   const slot = 320 / 7;
-  return `<svg class="chart" viewBox="0 0 320 180" role="img" aria-label="주간 섭취 칼로리 그래프">
-    ${list.map((d, i) => {
-      const status = dayStatus(byDate[d], goal);
-      const x = i * slot + 8;
-      const w = slot - 16;
-      return `<g data-act="goto" data-date="${d}" style="cursor:pointer">
+  const statuses = list.map((d) => dayStatus(byDate[d], goal));
+  const cx = (i) => i * slot + slot / 2;
+  // Order matters: bars, then the goal line, then the numbers with a background halo so the line never crosses them.
+  // The goal label sits in its own right-hand margin (x > 320) so it can't collide with a bar's number.
+  return `<svg class="chart" viewBox="0 0 352 180" role="img" aria-label="주간 섭취 칼로리 그래프">
+    ${list.map((d, i) => `<g data-act="goto" data-date="${d}" style="cursor:pointer">
         <rect x="${i * slot}" y="0" width="${slot}" height="180" fill="transparent"/>
-        ${status === 'none'
-          ? `<rect x="${x}" y="146" width="${w}" height="4" rx="2" fill="var(--line)"/>`
-          : `<rect x="${x}" y="${y(kcals[i])}" width="${w}" height="${150 - y(kcals[i])}" rx="4"
-               fill="${status === 'over' ? 'var(--neg)' : d === today() ? 'var(--accent)' : '#D8CFC2'}"/>
-             <text x="${x + w / 2}" y="${y(kcals[i]) - 6}" text-anchor="middle" font-size="9" fill="var(--muted)">${fmt(kcals[i])}</text>`}
-        <text x="${x + w / 2}" y="170" text-anchor="middle" font-size="12" fill="${d === today() ? 'var(--ink)' : 'var(--muted)'}" font-weight="${d === today() ? 600 : 400}">${WEEKDAYS[i]}</text>
-      </g>`;
-    }).join('')}
+        ${statuses[i] === 'none'
+          ? `<rect x="${i * slot + 8}" y="146" width="${slot - 16}" height="4" rx="2" fill="var(--line)"/>`
+          : `<rect x="${i * slot + 8}" y="${y(kcals[i])}" width="${slot - 16}" height="${150 - y(kcals[i])}" rx="4"
+               fill="${statuses[i] === 'over' ? 'var(--neg)' : d === today() ? 'var(--accent)' : '#D8CFC2'}"/>`}
+        <text x="${cx(i)}" y="170" text-anchor="middle" font-size="12" fill="${d === today() ? 'var(--ink)' : 'var(--muted)'}" font-weight="${d === today() ? 600 : 400}">${WEEKDAYS[i]}</text>
+      </g>`).join('')}
     <line x1="0" x2="320" y1="${y(goal)}" y2="${y(goal)}" stroke="var(--ink-2)" stroke-width="1" stroke-dasharray="3 4" pointer-events="none"/>
-    <text x="318" y="${y(goal) - 5}" text-anchor="end" font-size="10" fill="var(--muted)" pointer-events="none">목표 ${fmt(goal)}</text>
+    <g font-size="9" fill="var(--muted)" text-anchor="middle" paint-order="stroke" stroke="var(--bg)" stroke-width="4" stroke-linejoin="round" pointer-events="none">
+      ${list.map((d, i) => statuses[i] === 'none' ? '' : `<text x="${cx(i)}" y="${y(kcals[i]) - 6}">${fmt(kcals[i])}</text>`).join('')}
+    </g>
+    <text x="324" y="${y(goal) - 2}" font-size="9" fill="var(--muted)" pointer-events="none">목표<tspan x="324" dy="11">${fmt(goal)}</tspan></text>
   </svg>`;
 }
 
