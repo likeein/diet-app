@@ -152,6 +152,7 @@ async function api(path, body) {
   if (data.quota === 'minute') {
     throw Object.assign(new Error(`AI를 짧은 시간에 많이 써서 잠깐 막혔어요. ${data.retryAfter}초 뒤에 다시 쓸 수 있어요.`), { quota: 'minute', retryAfter: data.retryAfter });
   }
+  if (data.busy) throw Object.assign(new Error('구글 AI가 지금 붐벼서 분석하지 못했어요. 잠시 뒤 AI로 다시 계산을 눌러 주세요.'), { busy: true });
   if (res.ok && path === '/api/ai') delete localStorage.aiBlockedUntil;
   if (res.status === 401) throw new Error('연결 코드가 맞지 않아요. 설정 → 연결 코드에서 다시 입력해 주세요.');
   if (!res.ok) throw new Error(data.error || `서버 오류 (${res.status})`);
@@ -214,6 +215,9 @@ const saveCoach = (d, res) => { d.advice = res.advice; d.exerciseAdvice = res.ex
 const freshAdvice = (day) => (day.adviceAt || 0) > Number(localStorage.seenAdvice || 0);
 const clock = (ms) => new Date(ms).toLocaleTimeString('ko-KR', { hour: 'numeric', minute: '2-digit' });
 
+const BUSY_WAIT = 30; // seconds
+const BUSY_RETRIES = 3;
+const busyTries = new Map(); // entry id → automatic retries so far after "high demand"
 async function analyze(date, slot, id) {
   const day = await getDay(date);
   const entry = day.meals[slot].find((e) => e.id === id);
@@ -238,6 +242,7 @@ async function analyze(date, slot, id) {
       }
     }
     const res = await api('/api/ai', { prompt, image });
+    busyTries.delete(id);
     const small = entry.photo && !entry.small ? await keepSize(entry.photo) : null; // the AI is done with the big one
     await updateEntry(date, slot, id, (e, d) => {
       if (small) Object.assign(e, { photo: small, small: true });
@@ -256,6 +261,14 @@ async function analyze(date, slot, id) {
       setTimeout(resumePending, (err.retryAfter + 1) * 1000);
       return toast(`AI를 짧은 시간에 많이 써서 ${err.retryAfter}초 뒤에 이어서 분석해요.`);
     }
+    // Google overloaded: usually over within a minute, so wait and retry a few times before giving up.
+    const tries = (busyTries.get(id) || 0) + 1;
+    if (err.busy && tries <= BUSY_RETRIES) {
+      busyTries.set(id, tries);
+      setTimeout(resumePending, BUSY_WAIT * 1000);
+      return toast(`구글 AI가 지금 붐벼서 ${BUSY_WAIT}초 뒤에 다시 분석해요 (${tries}/${BUSY_RETRIES}).`);
+    }
+    busyTries.delete(id);
     await updateEntry(date, slot, id, (e) => { e.status = 'error'; e.error = err.message; });
     toast(err.message);
   }

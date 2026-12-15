@@ -179,6 +179,12 @@ test('ai route uses only the caller\'s own key, passes Gemini JSON through and r
     const bad = await worker.fetch(req('/api/ai', { token, body: { prompt: 'p' } }), env);
     assert.equal(bad.status, 502);
     assert.equal((await bad.json()).error, 'backend error');
+
+    // Google overloaded ("experiencing high demand"): flagged busy so the app retries by itself.
+    globalThis.fetch = async () => Response.json({ error: { code: 503, message: 'This model is currently experiencing high demand.', status: 'UNAVAILABLE' } }, { status: 503 });
+    const busy = await worker.fetch(req('/api/ai', { token, body: { prompt: 'p' } }), env);
+    assert.equal(busy.status, 503);
+    assert.equal((await busy.json()).busy, true);
   } finally {
     globalThis.fetch = realFetch;
   }

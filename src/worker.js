@@ -126,6 +126,8 @@ async function askGemini(env, key, { prompt, image }) {
     const wait = Math.ceil(parseFloat(details.find((d) => d.retryDelay)?.retryDelay) || 60);
     return json({ error: data.error?.message || 'quota', quota: perDay ? 'day' : 'minute', retryAfter: wait }, 429);
   }
+  // "This model is currently experiencing high demand": Google is briefly overloaded, the app retries by itself.
+  if (res.status === 503) return json({ error: data.error?.message || 'overloaded', busy: true }, 503);
   const text = data.candidates?.[0]?.content?.parts?.[0]?.text;
   if (!res.ok || !text) return json({ error: data.error?.message || `Gemini 오류 (${res.status})` }, 502);
   try {
