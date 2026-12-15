@@ -124,6 +124,13 @@ const describeDay = (day) =>
   }).filter(Boolean).join('\n');
 
 const userLine = (p) => `사용자: ${p.sex === 'm' ? '남성' : '여성'}, ${p.age}세, ${p.height}cm, 현재 ${p.weight}kg, 목표 ${p.goal}kg.`;
+// The target already holds the deficit, so the coach must not push the user to eat up to it.
+// Only a finished day far below it (1000 / 1200 kcal) gets a warning.
+const LIMIT_RULE = (p) => [
+  '사용자는 목표 체중까지 살을 빼는 중이야. 하루 최대 섭취량은 감량하려고 이미 줄여 둔 상한선이지 채워야 하는 양이 아니야.',
+  '상한선보다 적게 먹어도 괜찮아. 칼로리가 부족하다거나 더 먹어서 채우라고 하지 마. 운동으로 쓴 칼로리도 다시 먹어서 채울 필요 없어.',
+  `예외: 저녁까지 먹었거나 안 먹음으로 표시한 날의 하루 총섭취량이 ${p.sex === 'm' ? 1200 : 1000}kcal보다 적을 때만, 너무 적게 먹으면 근육이 빠지고 폭식하기 쉽다고 부드럽게 한 문장으로 알려 줘. 아직 남은 끼니나 기록 안 한 끼니가 있으면 이 말은 하지 마.`,
+].join('\n');
 const FOODS_RULE = 'foods: 새 식사의 음식별 칼로리(kcal)와 단백질(protein), 탄수화물(carbs), 지방(fat) 그램을 한국 1인분 기준으로 추정해. 사진에 음식이 없으면 빈 배열.\n사진에 여러 사람이 함께 먹는 상이 차려져 있으면 전부 더하지 말고, 사용자 설명이 있으면 그 말대로, 없으면 1인분으로 사용자가 먹은 양만 계산해.';
 
 const EXERCISE_RULE = [
@@ -141,9 +148,10 @@ export function buildPrompt({ profile, day, target, time, newMeal, recent = [], 
     '너는 친근한 한국인 다이어트 코치야.',
     userLine(profile),
     ...(period ? [PERIOD_RULE(period)] : []),
-    `하루 목표 섭취량 ${target}kcal, 오늘 운동으로 ${day.exercise || 0}kcal 소모 (목표에 더해서 생각해).`,
+    `하루 최대 섭취량 ${target}kcal, 오늘 운동으로 ${day.exercise || 0}kcal 소모.`,
+    LIMIT_RULE(profile),
     ...(recent.length ? [`최근 운동: ${recent.map((d) => `${d.date.slice(5)} ${d.exercise || 0}kcal`).join(', ')}`] : []),
-    `단백질 목표 ${proteinTarget(profile.weight)}g. 지금까지 단백질 ${m.protein}g, 탄수화물 ${m.carbs}g, 지방 ${m.fat}g.`,
+    `단백질 권장량 ${proteinTarget(profile.weight)}g. 지금까지 단백질 ${m.protein}g, 탄수화물 ${m.carbs}g, 지방 ${m.fat}g.`,
     `지금 시각 ${time}. 오늘 지금까지 기록:`,
     describeDay(day),
   ];
@@ -154,8 +162,9 @@ export function buildPrompt({ profile, day, target, time, newMeal, recent = [], 
     lines.push('foods: 빈 배열로 둬.');
   }
   lines.push(
-    'advice: 새 식사까지 포함해 오늘 남은 칼로리와 부족한 단백질을 계산하고, 다음 끼니를 무엇을 얼마나 먹으면 좋을지 2~3문장으로 구체적으로 조언해.',
-    '굶은 끼니를 다음 끼니에 몰아 먹지 않도록 하고, 지나치게 적게 먹는 것도 말려.',
+    'advice: 새 식사까지 포함해 오늘 먹은 양을 보고, 살이 빠지도록 다음 끼니를 무엇을 얼마나 가볍게 먹으면 좋을지 2~3문장으로 구체적으로 조언해. 남은 끼니가 없으면 더 먹으라고 하지 말고 오늘을 잘 마무리하게 해.',
+    '단백질이 적으면 먹는 양을 늘리지 말고, 다음 끼니에서 밥·면·기름진 음식을 줄이고 살코기, 생선, 달걀, 두부로 바꾸게 해.',
+    '굶은 끼니를 다음 끼니에 몰아 먹지 않도록 해.',
     '야식이나 술이 있으면 내일 아침을 어떻게 조절하면 좋을지도 한 문장 덧붙여. 운동 이야기는 advice가 아니라 exercise에 써.',
     EXERCISE_RULE,
   );
@@ -169,7 +178,8 @@ export function buildWeekPrompt({ profile, target, days, label, periodDays = {} 
     '너는 친근한 한국인 다이어트 코치야.',
     userLine(profile),
     ...(Object.keys(periodDays).length ? ['생리 기간이 있는 주야. 그 기간의 체중 증가와 운동 감소는 수분·컨디션 때문일 수 있으니 실패로 보지 말고 감안해.'] : []),
-    `하루 목표 섭취량 ${target}kcal (운동한 날은 운동 칼로리만큼 더), 단백질 목표 ${proteinTarget(profile.weight)}g, 물 목표 ${WATER_GOAL}잔.`,
+    LIMIT_RULE(profile),
+    `하루 최대 섭취량 ${target}kcal (운동한 날은 운동 칼로리만큼 더 먹어도 넘긴 게 아니야), 단백질 권장량 ${proteinTarget(profile.weight)}g, 물 목표 ${WATER_GOAL}잔.`,
     `${label} 한 주 기록:`,
     ...days.map((d) => {
       const m = dayMacros(d);

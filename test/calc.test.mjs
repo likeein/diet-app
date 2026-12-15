@@ -183,3 +183,16 @@ test('buildWeekPrompt asks for a separate exercise tip', () => {
   const p = buildWeekPrompt({ profile: { sex: 'f', age: 30, height: 162, weight: 60, goal: 54 }, target: 1400, days: [newDay('2026-12-08')], label: 'x' });
   assert.match(p, /^exercise: /m);
 });
+
+test('the coach treats the calorie target as a ceiling, not something to fill up', () => {
+  const profile = { sex: 'f', age: 30, height: 162, weight: 60, goal: 54 };
+  const daily = buildPrompt({ profile, day: newDay('2026-12-14'), target: 1400, time: '19:00', newMeal: null });
+  const weekly = buildWeekPrompt({ profile, target: 1400, days: [newDay('2026-12-08')], label: 'x' });
+  for (const p of [daily, weekly]) {
+    assert.match(p, /하루 최대 섭취량 1400kcal/);
+    assert.match(p, /채우라고 하지 마/);
+    assert.match(p, /1000kcal/); // a very low day still gets one gentle warning
+  }
+  assert.match(buildPrompt({ profile: { ...profile, sex: 'm' }, day: newDay('2026-12-14'), target: 1800, time: '19:00', newMeal: null }), /1200kcal/);
+  assert.doesNotMatch(daily, /부족한 단백질을 계산|목표에 더해서/);
+});
