@@ -190,6 +190,40 @@ test('ai route uses only the caller\'s own key, passes Gemini JSON through and r
   }
 });
 
+test('a slow or overloaded Gemini model hands over to the lighter one', async () => {
+  const env = { KV: fakeKV(), GEMINI_MODEL: 'main', GEMINI_BACKUP_MODEL: 'lite' };
+  const token = await claim(env);
+  env.KV.m.set(`user:${token}`, JSON.stringify({ key: 'k' }));
+  const answer = { foods: [], advice: 'a', exercise: 'e' };
+  const good = () => Response.json({ candidates: [{ content: { parts: [{ text: JSON.stringify(answer) }] } }] });
+  const overloaded = () => Response.json({ error: { message: 'high demand' } }, { status: 503 });
+  const realFetch = globalThis.fetch;
+  const ask = async (main, lite) => {
+    const models = [];
+    globalThis.fetch = async (url, init) => {
+      const model = url.match(/models\/(\w+):/)[1];
+      models.push(model);
+      assert.equal(JSON.parse(init.body).generationConfig.thinkingConfig.thinkingLevel, 'low');
+      assert.ok(init.signal, 'every call has a time limit');
+      return model === 'main' ? main() : lite();
+    };
+    const r = await worker.fetch(req('/api/ai', { token, body: { prompt: 'p' } }), env);
+    return [models.join(), r.status, await r.json()];
+  };
+  try {
+    assert.deepEqual(await ask(good, good), ['main', 200, answer]);
+    assert.deepEqual(await ask(overloaded, good), ['main,lite', 200, answer]);
+    assert.deepEqual(await ask(() => { throw new DOMException('timed out', 'TimeoutError'); }, good), ['main,lite', 200, answer]);
+    // The backup's own limits must not be reported as the user's daily quota: that would block the app until tomorrow.
+    const [, status, body] = await ask(overloaded, () => Response.json({ error: { message: 'quota' } }, { status: 429 }));
+    assert.equal(status, 503);
+    assert.equal(body.busy, true);
+    assert.equal(body.quota, undefined);
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+});
+
 test('Cloudflare KV daily limit comes back as quota "server", other errors still throw', async () => {
   const env = { KV: fakeKV() };
   const token = await claim(env);

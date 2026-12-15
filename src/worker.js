@@ -106,20 +106,42 @@ async function saveGeminiKey(env, token, user, raw) {
   return json({ ok: true });
 }
 
+const AI_WAIT = 20_000; // ms per model
+async function callGemini(model, key, parts) {
+  const started = Date.now();
+  let status = 503; // no answer in time counts as overloaded
+  let data = {};
+  try {
+    const res = await fetch(`${GEMINI}/${model}:generateContent`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-goog-api-key': key },
+      signal: AbortSignal.timeout(AI_WAIT),
+      body: JSON.stringify({
+        contents: [{ parts }],
+        // low: estimating calories needs little reasoning, and the default (medium) is much slower.
+        generationConfig: { responseMimeType: 'application/json', responseSchema: FOOD_SCHEMA, thinkingConfig: { thinkingLevel: 'low' } },
+      }),
+    });
+    data = await res.json();
+    status = res.status;
+  } catch (err) {
+    data = { error: { message: err.message } };
+  }
+  // Timing only: never the prompt, photo, answer or key.
+  console.log('gemini', model, data.modelVersion || '', status, `${Date.now() - started}ms`, 'thinking', data.usageMetadata?.thoughtsTokenCount || 0);
+  return { status, data };
+}
+
 async function askGemini(env, key, { prompt, image }) {
   if (!key) return json({ error: '설정 → AI 키에서 Gemini 키를 먼저 등록해 주세요' }, 400);
   const parts = [{ text: prompt }];
   if (image) parts.unshift({ inline_data: { mime_type: 'image/jpeg', data: image } });
-  const res = await fetch(`${GEMINI}/${env.GEMINI_MODEL}:generateContent`, {
-    method: 'POST',
-    headers: { 'content-type': 'application/json', 'x-goog-api-key': key },
-    body: JSON.stringify({
-      contents: [{ parts }],
-      generationConfig: { responseMimeType: 'application/json', responseSchema: FOOD_SCHEMA },
-    }),
-  });
-  const data = await res.json().catch(() => ({}));
-  if (res.status === 429) {
+  let { status, data } = await callGemini(env.GEMINI_MODEL, key, parts);
+  if (status === 503) { // overloaded or too slow: the lighter model answers instead
+    const backup = await callGemini(env.GEMINI_BACKUP_MODEL, key, parts);
+    if (backup.status === 200) ({ status, data } = backup);
+  }
+  if (status === 429) {
     // Free-tier limits: per minute (wait seconds) or per day (wait until midnight Pacific). The app shows which.
     const details = data.error?.details || [];
     const perDay = details.some((d) => d.violations?.some((v) => /PerDay/i.test(v.quotaId || '')));
@@ -127,9 +149,9 @@ async function askGemini(env, key, { prompt, image }) {
     return json({ error: data.error?.message || 'quota', quota: perDay ? 'day' : 'minute', retryAfter: wait }, 429);
   }
   // "This model is currently experiencing high demand": Google is briefly overloaded, the app retries by itself.
-  if (res.status === 503) return json({ error: data.error?.message || 'overloaded', busy: true }, 503);
+  if (status === 503) return json({ error: data.error?.message || 'overloaded', busy: true }, 503);
   const text = data.candidates?.[0]?.content?.parts?.[0]?.text;
-  if (!res.ok || !text) return json({ error: data.error?.message || `Gemini 오류 (${res.status})` }, 502);
+  if (status !== 200 || !text) return json({ error: data.error?.message || `Gemini 오류 (${status})` }, 502);
   try {
     return json(JSON.parse(text));
   } catch {
