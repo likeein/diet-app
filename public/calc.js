@@ -124,7 +124,7 @@ const describeDay = (day) =>
   }).filter(Boolean).join('\n');
 
 const userLine = (p) => `사용자: ${p.sex === 'm' ? '남성' : '여성'}, ${p.age}세, ${p.height}cm, 현재 ${p.weight}kg, 목표 ${p.goal}kg.`;
-const FOODS_RULE = 'foods: 새 식사의 음식별 칼로리(kcal)와 단백질(protein), 탄수화물(carbs), 지방(fat) 그램을 한국 1인분 기준으로 추정해. 사진에 음식이 없으면 빈 배열.';
+const FOODS_RULE = 'foods: 새 식사의 음식별 칼로리(kcal)와 단백질(protein), 탄수화물(carbs), 지방(fat) 그램을 한국 1인분 기준으로 추정해. 사진에 음식이 없으면 빈 배열.\n사진에 여러 사람이 함께 먹는 상이 차려져 있으면 전부 더하지 말고, 사용자 설명이 있으면 그 말대로, 없으면 1인분으로 사용자가 먹은 양만 계산해.';
 
 const EXERCISE_RULE = [
   'exercise: 운동 조언을 1~2문장으로 따로 써. 운동 칼로리는 애플 건강 앱의 활동 에너지야.',
@@ -148,7 +148,8 @@ export function buildPrompt({ profile, day, target, time, newMeal, recent = [], 
     describeDay(day),
   ];
   if (newMeal) {
-    lines.push(`새로 기록하는 ${SLOT_NAMES[newMeal.slot]}: ${newMeal.hasPhoto ? '첨부한 사진' : ''}${newMeal.text ? ` "${newMeal.text}"` : ''}`, FOODS_RULE);
+    const what = newMeal.hasPhoto ? `첨부한 사진${newMeal.text ? `. 사용자 설명: "${newMeal.text}"` : ''}` : `"${newMeal.text}"`;
+    lines.push(`새로 기록하는 ${SLOT_NAMES[newMeal.slot]}: ${what}`, FOODS_RULE);
   } else {
     lines.push('foods: 빈 배열로 둬.');
   }

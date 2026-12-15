@@ -155,6 +155,18 @@ test('buildPrompt mentions skipped meals and the new meal', () => {
   assert.match(p, /^exercise: /m);
 });
 
+test('a photo with a note: the AI counts only what the user ate from a shared table', () => {
+  const p = buildPrompt({
+    profile: { sex: 'f', age: 30, height: 162, weight: 60, goal: 54 },
+    day: newDay('2026-12-14'),
+    target: 1400,
+    time: '19:00',
+    newMeal: { slot: 'dinner', text: '남편이랑 둘이 먹음, 나는 밥 반 공기', hasPhoto: true },
+  });
+  assert.match(p, /새로 기록하는 저녁: 첨부한 사진\. 사용자 설명: "남편이랑 둘이 먹음, 나는 밥 반 공기"/);
+  assert.match(p, /여러 사람.*사용자.*먹은 양만/);
+});
+
 test('buildPrompt gives the coach the last days of exercise', () => {
   const p = buildPrompt({
     profile: { sex: 'f', age: 30, height: 162, weight: 60, goal: 54 },

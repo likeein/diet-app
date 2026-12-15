@@ -773,7 +773,9 @@ async function openEntryDialog(slot, id) {
   $dialog.innerHTML = `<form method="dialog" data-form="entry" data-slot="${slot}" data-id="${id}">
     <h2>${SLOT_NAMES[slot]} · ${esc(e.time)}</h2>
     ${e.photo ? `<img src="${photoUrl(e)}" alt="식사 사진">` : ''}
-    ${e.text ? `<p>${esc(e.text)}</p>` : ''}
+    ${e.photo
+      ? `<label>설명<textarea name="text" placeholder="예: 남편이랑 둘이 먹음, 나는 밥 반 공기">${esc(e.text || '')}</textarea></label>`
+      : e.text ? `<p>${esc(e.text)}</p>` : ''}
     ${e.status === 'error' ? `<p class="banner">분석하지 못했어요: ${esc(e.error)}<br>아래에서 <b>AI로 다시 계산</b>하거나, 음식과 칼로리를 직접 적어 저장하거나, <b>삭제</b>할 수 있어요.</p>` : ''}
     <p class="muted">AI 추정치예요. 틀린 칼로리는 직접 고쳐 주세요.</p>
     <div id="food-rows">${(e.foods.length ? e.foods : [undefined]).map(foodRow).join('')}</div>
@@ -806,21 +808,35 @@ async function openQuickDialog(slot) {
 
 // ---------- events ----------
 let photoSlot = null;
-document.getElementById('photo-input').addEventListener('change', async (ev) => {
-  const files = [...ev.target.files];
+let photoFiles = [];
+// Picking photos opens a note box first, e.g. "남편이랑 둘이 먹음, 나는 밥 반 공기", so a shared table isn't counted as all hers.
+document.getElementById('photo-input').addEventListener('change', (ev) => {
+  photoFiles = [...ev.target.files];
   ev.target.value = '';
-  if (!files.length || !photoSlot) return;
+  if (!photoFiles.length || !photoSlot) return;
+  $dialog.innerHTML = `<form method="dialog" class="stack" data-form="photo" data-slot="${photoSlot}">
+    <h2>${SLOT_NAMES[photoSlot]} 사진${photoFiles.length > 1 ? ` ${photoFiles.length}장` : ''}</h2>
+    <div class="thumbs">${photoFiles.map((f) => `<img src="${URL.createObjectURL(f)}" alt="">`).join('')}</div>
+    <label>설명 (안 적어도 돼요)<textarea name="text" placeholder="예: 남편이랑 둘이 먹음, 나는 밥 반 공기랑 찌개 조금"></textarea></label>
+    <p class="muted">같이 먹은 상이면 내가 먹은 양을 적어 주세요. 적지 않으면 1인분으로 계산해요.</p>
+    <div class="row"><button class="btn primary">AI로 분석</button><button class="btn ghost" value="cancel" formnovalidate>취소</button></div>
+  </form>`;
+  $dialog.showModal();
+});
+async function addPhotos(slot, text) {
+  const files = photoFiles;
+  photoFiles = [];
   if (files.length > 1) toast(`사진 ${files.length}장을 차례로 분석할게요`);
   let failed = 0;
   for (const file of files) {
     try {
-      await addEntry(photoSlot, { photo: await shrinkPhoto(file) });
+      await addEntry(slot, { photo: await shrinkPhoto(file), ...(text && { text }) });
     } catch {
       failed++;
     }
   }
   if (failed) toast(`사진 ${failed}장을 읽지 못했어요. 다른 사진으로 다시 시도해 주세요.`);
-});
+}
 
 document.getElementById('import-input').addEventListener('change', async (ev) => {
   const file = ev.target.files[0];
@@ -977,9 +993,10 @@ async function onAct(act, el) {
     case 'delete-entry': {
       const form = el.closest('form');
       const { slot: s, id } = form.dataset;
+      const note = form.querySelector('textarea[name="text"]')?.value.trim();
       $dialog.close();
       if (act === 'reanalyze') {
-        await updateEntry(state.date, s, id, (x) => { x.status = 'pending'; });
+        await updateEntry(state.date, s, id, (x) => { x.status = 'pending'; if (note !== undefined) x.text = note; });
         return queueAnalysis(state.date, s, id);
       }
       if (!confirm('이 기록을 삭제할까요?')) return;
@@ -1107,6 +1124,10 @@ document.addEventListener('submit', async (ev) => {
     $dialog.close();
     return addEntry(form.dataset.slot, { text: data.text.trim() });
   }
+  if (kind === 'photo') {
+    $dialog.close();
+    return addPhotos(form.dataset.slot, data.text.trim());
+  }
   if (kind === 'entry') {
     const num = (row, k) => Math.max(0, Math.round(+row.querySelector(`[name="${k}"]`).value || 0));
     const foods = [...form.querySelectorAll('.food-row')].map((row) => ({
@@ -1116,6 +1137,7 @@ document.addEventListener('submit', async (ev) => {
     $dialog.close();
     await updateEntry(state.date, form.dataset.slot, form.dataset.id, (e) => {
       e.foods = foods.filter((f) => f.name || f.kcal);
+      if (data.text !== undefined) e.text = data.text.trim();
       e.status = 'done';
       delete e.error;
     });
