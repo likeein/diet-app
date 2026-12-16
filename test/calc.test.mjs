@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  dailyTarget, dayKcal, newDay, buildPrompt, dayStatus, summarize,
+  dailyTarget, dayKcal, entryKcal, newDay, buildPrompt, dayStatus, summarize,
   dayMacros, frequentFoods, lastMealAt, goalEta, buildWeekPrompt, proteinTarget, normalizeDay, nextQuotaReset, periodDay, pruneDay, monthsAgo,
 } from '../public/calc.js';
 
@@ -195,4 +195,12 @@ test('the coach treats the calorie target as a ceiling, not something to fill up
   }
   assert.match(buildPrompt({ profile: { ...profile, sex: 'm' }, day: newDay('2026-12-14'), target: 1800, time: '19:00', newMeal: null }), /1200kcal/);
   assert.doesNotMatch(daily, /부족한 단백질을 계산|목표에 더해서/);
+});
+
+test('one-decimal amounts add up without float noise', () => {
+  const day = newDay('2026-12-16');
+  day.meals.lunch.push({ foods: [{ name: 'a', kcal: 0.1, protein: 0.1, carbs: 10.5, fat: 1.1 }, { name: 'b', kcal: 0.2, protein: 0.2, carbs: 0.2, fat: 2.2 }] });
+  assert.equal(entryKcal(day.meals.lunch[0]), 0.3);
+  assert.equal(dayKcal(day), 0.3);
+  assert.deepEqual(dayMacros(day), { protein: 0.3, carbs: 10.7, fat: 3.3 });
 });

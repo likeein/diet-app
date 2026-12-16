@@ -1,6 +1,6 @@
 import {
   SLOTS, SLOT_NAMES, WATER_GOAL, newDay, normalizeDay, dailyTarget, dayKcal, entryKcal, buildPrompt, buildWeekPrompt,
-  dayStatus, summarize, dayMacros, proteinTarget, frequentFoods, lastMealAt, goalEta,
+  round1, dayStatus, summarize, dayMacros, proteinTarget, frequentFoods, lastMealAt, goalEta,
   nextQuotaReset, periodDay, pruneDay, monthsAgo,
 } from './calc.js';
 import { guideHtml, SHORTCUT_RUN_URL, AISTUDIO_KEY_URL } from './guides.js';
@@ -45,6 +45,7 @@ const $app = document.getElementById('app');
 const $dialog = document.getElementById('dialog');
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
 const fmt = (n) => Math.round(n).toLocaleString('ko-KR');
+const fmt1 = (n) => round1(n).toLocaleString('ko-KR'); // single foods and meals show the decimal that was typed in
 const today = () => new Date().toLocaleDateString('sv-SE'); // YYYY-MM-DD in local time
 const nowHM = () => new Date().toTimeString().slice(0, 5);
 const shiftDate = (date, n) => {
@@ -229,7 +230,7 @@ async function analyze(date, slot, id) {
       day: others,
       target: await target(),
       time: date === today() ? nowHM() : `${entry.time} (지난 날짜 기록)`,
-      newMeal: { slot, text: entry.text, hasPhoto: !!entry.photo },
+      newMeal: { slot, text: entry.text || (entry.photo ? '' : entry.foods.map((f) => f.name).join(', ')), hasPhoto: !!entry.photo }, // typed-in foods have no text
       recent: await recentExercise(date),
       period: periodDay(date, await periodFlags()),
     });
@@ -253,7 +254,7 @@ async function analyze(date, slot, id) {
       saveCoach(d, res);
     });
     const done = (await getDay(date)).meals[slot].find((e) => e.id === id);
-    if (done) toast(`${SLOT_NAMES[slot]} 분석 끝: ${done.foods.map((f) => f.name).join(', ') || '음식을 찾지 못했어요'} ${fmt(entryKcal(done))} kcal. AI 조언도 새로 왔어요`);
+    if (done) toast(`${SLOT_NAMES[slot]} 분석 끝: ${done.foods.map((f) => f.name).join(', ') || '음식을 찾지 못했어요'} ${fmt1(entryKcal(done))} kcal. AI 조언도 새로 왔어요`);
   } catch (err) {
     // Connection dropped: keep it 'pending' so resumePending() picks it up when the app is back on screen.
     if (err.offline) return toast('연결이 끊겨 분석을 잠시 멈췄어요. 앱으로 돌아오면 이어서 분석해요.');
@@ -359,7 +360,7 @@ async function viewToday() {
   if (fresh && localStorage['fold:coach'] !== 'closed') setTimeout(() => { localStorage.seenAdvice = Date.now(); });
   const goal = await target();
   const budget = goal + (day.exercise || 0);
-  const eaten = dayKcal(day);
+  const eaten = Math.round(dayKcal(day)); // whole, so eaten and left add up on screen
   const left = budget - eaten;
   const isToday = state.date === today();
   const R = 102; // the plate's rim, between the dish edge (120) and the well (84)
@@ -386,7 +387,7 @@ async function viewToday() {
 
   const entryHtml = (slot, e) => {
     const names = e.status === 'pending' ? 'AI가 분석하고 있어요…' : e.foods.map((f) => f.name).join(', ') || e.text || '음식을 찾지 못했어요';
-    const kcal = e.status === 'error' ? '분석 실패 · 눌러서 다시 시도하거나 삭제' : e.status === 'pending' ? '보통 10~20초 걸려요. 앱을 켜 둔 채로 기다려 주세요' : `${fmt(entryKcal(e))} kcal`;
+    const kcal = e.status === 'error' ? '분석 실패 · 눌러서 다시 시도하거나 삭제' : e.status === 'pending' ? '보통 10~20초 걸려요. 앱을 켜 둔 채로 기다려 주세요' : `${fmt1(entryKcal(e))} kcal`;
     return `<button class="entry ${e.status}" data-act="open" data-slot="${slot}" data-id="${e.id}">
       ${e.photo ? `<img src="${photoUrl(e)}" alt="">` : `<span class="thumb">${icon('pencil', 20)}</span>`}
       <span class="what"><span class="names">${esc(names)}</span><span class="kcal">${esc(kcal)}</span></span>
@@ -398,7 +399,7 @@ async function viewToday() {
     const skipped = day.skipped.includes(slot);
     const sum = entries.reduce((a, e) => a + entryKcal(e), 0);
     return `<li class="meal" data-slot="${slot}">
-      <div class="meal-head"><h2>${SLOT_NAMES[slot]}</h2><span class="muted">${entries.length ? `${fmt(sum)} kcal` : ''}</span></div>
+      <div class="meal-head"><h2>${SLOT_NAMES[slot]}</h2><span class="muted">${entries.length ? `${fmt1(sum)} kcal` : ''}</span></div>
       ${entries.map((e) => entryHtml(slot, e)).join('')}
       ${skipped
         ? `<div class="row skipped">안 먹었어요 <button class="btn ghost" data-act="unskip" data-slot="${slot}">취소</button></div>`
@@ -766,23 +767,39 @@ function openTextDialog(slot) {
   $dialog.innerHTML = `<form method="dialog" class="stack" data-form="text" data-slot="${slot}">
     <h2>${SLOT_NAMES[slot]} 기록</h2>
     <label>무엇을 얼마나 드셨나요?<textarea name="text" required placeholder="예: 김치찌개 1인분, 공깃밥 반 공기, 계란말이 2조각"></textarea></label>
-    <div class="row"><button class="btn primary">AI로 칼로리 계산</button><button class="btn ghost" value="cancel" formnovalidate>닫기</button></div>
+    <div class="row"><button class="btn primary">AI로 칼로리 계산</button><button type="button" class="btn" data-act="manual">직접 입력</button><button class="btn ghost" value="cancel" formnovalidate>닫기</button></div>
   </form>`;
   $dialog.showModal();
+}
+
+const NUTRIENTS = [['carbs', '탄수화물'], ['protein', '단백질'], ['fat', '지방']];
+const foodRow = (f = {}, required = '') => `<div class="food-row">
+    <input name="name" placeholder="음식" value="${esc(f.name ?? '')}" aria-label="음식 이름" pattern=".*\\S.*" ${required}>
+    <input name="kcal" type="number" inputmode="decimal" min="0" step="0.1" placeholder="kcal" value="${esc(f.kcal ?? '')}" aria-label="칼로리" ${required}>
+    <button type="button" class="btn ghost" data-act="row-del" aria-label="이 음식 빼기">✕</button>
+    <div class="grams">${NUTRIENTS.map(([k, label]) =>
+      `<label>${label} (g)<input name="${k}" type="number" inputmode="decimal" min="0" step="0.1" placeholder="0" value="${esc(f[k] ?? '')}"></label>`).join('')}</div>
+  </div>`;
+const readFoods = (form) => [...form.querySelectorAll('.food-row')].map((row) => {
+  const num = (k) => Math.max(0, round1(+row.querySelector(`[name="${k}"]`).value || 0));
+  return { name: row.querySelector('[name="name"]').value.trim(), kcal: num('kcal'), protein: num('protein'), carbs: num('carbs'), fat: num('fat') };
+}).filter((f) => f.name || f.kcal);
+
+// Replaces the text dialog, which is already open; what was typed there becomes the food's name.
+function showManualForm(slot, name) {
+  $dialog.innerHTML = `<form method="dialog" data-form="manual" data-slot="${slot}">
+    <h2>${SLOT_NAMES[slot]} 직접 입력</h2>
+    <p class="muted">AI를 쓰지 않고 적은 숫자 그대로 저장해요. 소수점 한 자리까지 쓸 수 있고, 모르는 영양소는 비워 두세요.</p>
+    <div id="food-rows">${foodRow({ name }, 'required')}</div>
+    <button type="button" class="btn ghost" data-act="row-add">+ 음식 추가</button>
+    <div class="row" style="margin-top:12px"><button class="btn primary">저장</button><button class="btn ghost" value="cancel" formnovalidate>닫기</button></div>
+  </form>`;
 }
 
 async function openEntryDialog(slot, id) {
   const day = await getDay(state.date);
   const e = day.meals[slot].find((x) => x.id === id);
   if (!e) return;
-  // Macros ride along in hidden inputs so editing a name or kcal keeps the AI's grams.
-  const foodRow = (f = { name: '', kcal: '' }) => `<div class="food-row">
-    <input name="name" placeholder="음식" value="${esc(f.name)}" aria-label="음식 이름">
-    <input name="kcal" type="number" inputmode="numeric" min="0" placeholder="kcal" value="${esc(f.kcal)}" aria-label="칼로리">
-    <button type="button" class="btn ghost" data-act="row-del" aria-label="이 음식 빼기">✕</button>
-    ${['protein', 'carbs', 'fat'].map((k) => `<input type="hidden" name="${k}" value="${esc(f[k] ?? 0)}">`).join('')}
-    ${f.protein || f.carbs || f.fat ? `<span class="muted macro-line">단백질 ${esc(f.protein ?? 0)}g · 탄수 ${esc(f.carbs ?? 0)}g · 지방 ${esc(f.fat ?? 0)}g</span>` : ''}
-  </div>`;
   $dialog.innerHTML = `<form method="dialog" data-form="entry" data-slot="${slot}" data-id="${id}">
     <h2>${SLOT_NAMES[slot]} · ${esc(e.time)}</h2>
     ${e.photo ? `<img src="${photoUrl(e)}" alt="식사 사진">` : ''}
@@ -790,8 +807,8 @@ async function openEntryDialog(slot, id) {
       ? `<label>설명<textarea name="text" placeholder="예: 남편이랑 둘이 먹음, 나는 밥 반 공기">${esc(e.text || '')}</textarea></label>`
       : e.text ? `<p>${esc(e.text)}</p>` : ''}
     ${e.status === 'error' ? `<p class="banner">분석하지 못했어요: ${esc(e.error)}<br>아래에서 <b>AI로 다시 계산</b>하거나, 음식과 칼로리를 직접 적어 저장하거나, <b>삭제</b>할 수 있어요.</p>` : ''}
-    <p class="muted">AI 추정치예요. 틀린 칼로리는 직접 고쳐 주세요.</p>
-    <div id="food-rows">${(e.foods.length ? e.foods : [undefined]).map(foodRow).join('')}</div>
+    <p class="muted">AI가 계산한 숫자는 추정치예요. 틀린 곳은 직접 고쳐 주세요.</p>
+    <div id="food-rows">${(e.foods.length ? e.foods : [{}]).map((f) => foodRow(f)).join('')}</div>
     <button type="button" class="btn ghost" data-act="row-add">+ 음식 추가</button>
     <div class="row" style="margin-top:12px">
       <button class="btn primary" value="save">저장</button>
@@ -801,8 +818,6 @@ async function openEntryDialog(slot, id) {
     </div>
   </form>`;
   $dialog.showModal();
-  $dialog.querySelector('[data-act="row-add"]').onclick = () =>
-    document.getElementById('food-rows').insertAdjacentHTML('beforeend', foodRow());
 }
 
 let quickList = [];
@@ -813,7 +828,7 @@ async function openQuickDialog(slot) {
       ? `<p class="muted">누르면 바로 기록돼요. AI를 쓰지 않아서 무료 사용량도 아껴요.</p>
          <ul class="list">${quickList.map((f, i) => `<li><button data-act="quick-add" data-slot="${slot}" data-i="${i}">
            <span>${esc(f.name)}<br><span class="muted">${f.count}번 먹음${f.protein ? ` · 단백질 ${f.protein}g` : ''}</span></span>
-           <b>${fmt(f.kcal)} kcal</b></button></li>`).join('')}</ul>`
+           <b>${fmt1(f.kcal)} kcal</b></button></li>`).join('')}</ul>`
       : '<p class="muted">아직 기록한 음식이 없어요. 사진이나 글로 몇 번 기록하면 여기에 모여요.</p>'}
     <button class="btn" data-act="close-dialog">닫기</button>`;
   $dialog.showModal();
@@ -896,6 +911,7 @@ async function onAct(act, el) {
     }
     case 'photo': photoSlot = slot; return document.getElementById('photo-input').click();
     case 'text': return openTextDialog(slot);
+    case 'manual': return showManualForm(el.form.dataset.slot, el.form.elements.text.value.trim());
     case 'quick': return openQuickDialog(slot);
     case 'quick-add': {
       const { count, ...food } = quickList[+el.dataset.i];
@@ -1001,6 +1017,7 @@ async function onAct(act, el) {
       if (v !== null && Number(v) >= 0) return setExercise(Number(v));
       return;
     }
+    case 'row-add': return document.getElementById('food-rows').insertAdjacentHTML('beforeend', foodRow({}, el.form.dataset.form === 'manual' ? 'required' : ''));
     case 'row-del': return el.closest('.food-row').remove();
     case 'reanalyze':
     case 'delete-entry': {
@@ -1137,19 +1154,22 @@ document.addEventListener('submit', async (ev) => {
     $dialog.close();
     return addEntry(form.dataset.slot, { text: data.text.trim() });
   }
+  if (kind === 'manual') {
+    const foods = readFoods(form);
+    $dialog.close();
+    if (!foods.length) return; // every row was removed
+    await addEntry(form.dataset.slot, { foods, status: 'done' });
+    return toast(`${SLOT_NAMES[form.dataset.slot]}에 기록했어요`);
+  }
   if (kind === 'photo') {
     $dialog.close();
     return addPhotos(form.dataset.slot, data.text.trim());
   }
   if (kind === 'entry') {
-    const num = (row, k) => Math.max(0, Math.round(+row.querySelector(`[name="${k}"]`).value || 0));
-    const foods = [...form.querySelectorAll('.food-row')].map((row) => ({
-      name: row.querySelector('[name="name"]').value.trim(),
-      kcal: num(row, 'kcal'), protein: num(row, 'protein'), carbs: num(row, 'carbs'), fat: num(row, 'fat'),
-    }));
+    const foods = readFoods(form);
     $dialog.close();
     await updateEntry(state.date, form.dataset.slot, form.dataset.id, (e) => {
-      e.foods = foods.filter((f) => f.name || f.kcal);
+      e.foods = foods;
       if (data.text !== undefined) e.text = data.text.trim();
       e.status = 'done';
       delete e.error;

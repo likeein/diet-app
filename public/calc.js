@@ -31,12 +31,13 @@ export function dailyTarget({ sex, age, height, weight }) {
 // 1.2 g per kg body weight: a common floor for keeping muscle while losing fat.
 export const proteinTarget = (weight) => Math.round(weight * 1.2);
 
-export const entryKcal = (entry) => entry.foods.reduce((sum, f) => sum + (Number(f.kcal) || 0), 0);
-export const dayKcal = (day) => SLOTS.reduce((sum, s) => sum + day.meals[s].reduce((a, e) => a + entryKcal(e), 0), 0);
+export const round1 = (n) => Math.round(n * 10) / 10; // amounts are kept to one decimal; also clears float noise from sums
+export const entryKcal = (entry) => round1(entry.foods.reduce((sum, f) => sum + (Number(f.kcal) || 0), 0));
+export const dayKcal = (day) => round1(SLOTS.reduce((sum, s) => sum + day.meals[s].reduce((a, e) => a + entryKcal(e), 0), 0));
 
 export function dayMacros(day) {
   const total = { protein: 0, carbs: 0, fat: 0 };
-  for (const s of SLOTS) for (const e of day.meals[s]) for (const f of e.foods) for (const k of MACROS) total[k] += Number(f[k]) || 0;
+  for (const s of SLOTS) for (const e of day.meals[s]) for (const f of e.foods) for (const k of MACROS) total[k] = round1(total[k] + (Number(f[k]) || 0));
   return total;
 }
 
