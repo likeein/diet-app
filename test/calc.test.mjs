@@ -2,8 +2,19 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   dailyTarget, dayKcal, entryKcal, newDay, buildPrompt, dayStatus, summarize,
-  dayMacros, frequentFoods, lastMealAt, goalEta, buildWeekPrompt, proteinTarget, normalizeDay, nextQuotaReset, periodDay, pruneDay, monthsAgo,
+  dayMacros, frequentFoods, lastMealAt, goalEta, buildWeekPrompt, proteinTarget, normalizeDay, nextQuotaReset, periodDay, pruneDay, monthsAgo, bmi,
 } from '../public/calc.js';
+
+test('BMI uses the Korean adult cut-offs, and has no label under 19', () => {
+  const at = (weight, age = 30) => bmi({ height: 160, age }, weight);
+  assert.deepEqual(at(60), { value: 23.4, label: '과체중' });
+  assert.equal(at(47).label, '저체중'); // 18.4
+  assert.equal(at(47.4).label, '정상'); // 18.5
+  assert.equal(at(58.6).label, '정상'); // 22.9
+  assert.deepEqual(at(58.8), { value: 23, label: '과체중' }); // 22.97 shows as 23.0, so the label follows it
+  assert.equal(at(64).label, '비만'); // 25.0
+  assert.deepEqual(at(60, 18), { value: 23.4, label: '' });
+});
 
 test('old days lose meals, photos and period marks but keep weight', () => {
   assert.equal(monthsAgo('2026-12-14', 3), '2026-09-14');

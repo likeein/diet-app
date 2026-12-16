@@ -1,7 +1,7 @@
 import {
   SLOTS, SLOT_NAMES, WATER_GOAL, newDay, normalizeDay, dailyTarget, dayKcal, entryKcal, buildPrompt, buildWeekPrompt,
   round1, dayStatus, summarize, dayMacros, proteinTarget, frequentFoods, lastMealAt, goalEta,
-  nextQuotaReset, periodDay, pruneDay, monthsAgo,
+  nextQuotaReset, periodDay, pruneDay, monthsAgo, bmi,
 } from './calc.js';
 import { guideHtml, SHORTCUT_RUN_URL, AISTUDIO_KEY_URL } from './guides.js';
 import { icon, THEMES, currentTheme, applyTheme } from './ui.js';
@@ -619,8 +619,10 @@ async function viewWeight() {
         'more-data': '1주 이상에 걸쳐 3번 넘게 체중을 기록하면 목표 달성 예상일을 알려 드려요.',
         'not-losing': `최근 4주 추세가 주 ${eta.perWeek > 0 ? '+' : ''}${eta.perWeek}kg이라 아직 예상일을 계산할 수 없어요.`,
       }[eta.reason] || '';
+  const bmiText = (kg) => { const b = bmi(state.profile, kg); return `<b>${b.value.toFixed(1)}</b>${b.label && ` ${b.label}`}`; };
   return `<h1>체중</h1>
     <p>지금 <b>${now}kg</b> · ${togo > 0 ? `목표까지 ${togo}kg 남았어요` : '목표에 도달했어요'}</p>
+    <p>BMI ${bmiText(now)} · 목표 체중이면 ${bmiText(goal)}</p>
     ${periodNote ? `<p class="muted">${periodNote}</p>` : ''}
     ${etaText ? `<p class="muted">${etaText}</p>` : ''}
     <form class="stack" data-form="weight">

@@ -32,6 +32,14 @@ export function dailyTarget({ sex, age, height, weight }) {
 export const proteinTarget = (weight) => Math.round(weight * 1.2);
 
 export const round1 = (n) => Math.round(n * 10) / 10; // amounts are kept to one decimal; also clears float noise from sums
+
+// Korean adult cut-offs (23 and 25, lower than the WHO's 25 and 30). Under 19 they don't apply, so no label.
+export function bmi({ height, age }, weight) {
+  const value = round1(weight / (height / 100) ** 2);
+  const label = age < 19 ? '' : value < 18.5 ? '저체중' : value < 23 ? '정상' : value < 25 ? '과체중' : '비만';
+  return { value, label };
+}
+
 export const entryKcal = (entry) => round1(entry.foods.reduce((sum, f) => sum + (Number(f.kcal) || 0), 0));
 export const dayKcal = (day) => round1(SLOTS.reduce((sum, s) => sum + day.meals[s].reduce((a, e) => a + entryKcal(e), 0), 0));
 
