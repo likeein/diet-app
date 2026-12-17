@@ -53,6 +53,10 @@ const GUIDES = {
         art: mock('새로운 단축어', action('건강 샘플 찾기', `<div class="mock-param">${hl('<span>유형 · <b>활동 에너지</b></span>')}</div><div class="mock-param">${hl('<span>시작 날짜 · <b>오늘임</b></span>')}</div>`)),
       },
       {
+        text: '같은 동작의 아래쪽에서 <b>단위</b>는 <b>kcal</b>, <b>다음으로 그룹화</b>는 <b>일</b>로 맞추세요.',
+        art: mock('새로운 단축어', action('건강 샘플 찾기', `<div class="mock-param">${hl('<span>단위 · <b>kcal</b></span>')}</div><div class="mock-param">${hl('<span>다음으로 그룹화 · <b>일</b></span>')}</div>`)),
+      },
+      {
         text: '다시 검색창에 <b>통계</b>를 입력해 <b>통계 계산</b>을 추가하세요. 계산 방식이 "평균"으로 되어 있으면 눌러서 <b>합계</b>로 바꾸세요.',
         art: mock('새로운 단축어', `${action('건강 샘플 찾기')}${action('통계 계산', `<div class="mock-param">${hl('<span><b>합계</b></span>')}</div>`)}`),
       },
